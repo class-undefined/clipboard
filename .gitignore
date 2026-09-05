@@ -1,0 +1,37 @@
+# Swift Package Manager and build outputs
+/.build/
+/.swiftpm/
+/build/
+/dist/
+/DerivedData/
+
+# Xcode user state
+xcuserdata/
+*.xcuserstate
+*.xccheckout
+*.xcscmblueprint
+
+# macOS and editor temporary files
+.DS_Store
+.AppleDouble
+._*
+*.swp
+*.swo
+*~
+
+# Test coverage and local logs
+/coverage/
+*.profraw
+*.profdata
+*.log
+
+# Local configuration, signing credentials, and debug clipboard data
+.env
+.env.*
+!.env.example
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile
+/local-data/
+/history.json

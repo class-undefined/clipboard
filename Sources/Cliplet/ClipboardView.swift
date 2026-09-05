@@ -5,50 +5,66 @@ import ServiceManagement
 
 struct ClipboardView: View {
     @ObservedObject var store: ClipboardStore
+    @ObservedObject private var permission = AccessibilityPermission.shared
+    private var effectiveDirectPaste: Bool { store.directPaste && permission.isGranted }
     var useClip: (Clip, Bool) -> Void
     var dismiss: () -> Void
+    var openSettings: () -> Void
     @FocusState private var searchFocused: Bool
-    @State private var showSettings = false
     @State private var showBoard = false
     @State private var boardName = ""
     @State private var preview: Clip?
+    @State private var lastHoverLocation = NSEvent.mouseLocation
+    @StateObject private var scrollFeedback = CardScrollFeedback()
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var systemReduceTransparency
+    @Environment(\.demoReducedEffects) private var demoReducedEffects
+    @Environment(\.colorSchemeContrast) private var contrast
+    private var reduceMotion: Bool { systemReduceMotion || demoReducedEffects }
+    private var reduceTransparency: Bool { systemReduceTransparency || demoReducedEffects }
+
+    private var panelShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(topLeadingRadius: 20, topTrailingRadius: 20)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            topbar
-            Rectangle().fill(Theme.ink.opacity(0.07)).frame(height: 1).padding(.horizontal, 26)
-            heading
+            ViewThatFits(in: .horizontal) {
+                topbar(compact: false)
+                topbar(compact: true)
+            }
+            Divider().padding(.horizontal, PanelLayout.inset)
             if store.filtered.isEmpty { emptyState } else { cards }
             footer
         }
         .background {
             ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                Color(hex: "F7F5F4").opacity(0.88)
-                VStack { Color.white.opacity(0.4).frame(height: 80); Spacer() }
+                PanelMaterial(opaque: reduceTransparency)
+                Theme.panel.opacity(reduceTransparency ? 1 : 0.12)
             }
         }
         .foregroundStyle(Theme.ink)
-        .clipShape(RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).stroke(.white.opacity(0.8), lineWidth: 1))
-        .environment(\.colorScheme, .light)
+        .clipShape(panelShape)
+        .overlay(panelShape.strokeBorder(Theme.separator.opacity(contrast == .increased ? 1 : 0.5), lineWidth: 0.5).allowsHitTesting(false))
         .buttonStyle(QuietButton())
         .onReceive(NotificationCenter.default.publisher(for: .focusClipSearch)) { _ in searchFocused = true }
         .onReceive(NotificationCenter.default.publisher(for: .previewClip)) { _ in preview = store.selected }
         .onChange(of: store.query) { _, _ in store.selectedID = store.filtered.first?.id }
         .onChange(of: store.selection) { _, _ in store.selectedID = store.filtered.first?.id }
         .onChange(of: store.kindFilter) { _, _ in store.selectedID = store.filtered.first?.id }
-        .sheet(isPresented: $showSettings) { SettingsView(store: store) }
         .sheet(item: $preview) { clip in ClipDetail(clip: clip, copy: { useClip(clip, false) }) }
         .sheet(isPresented: $showBoard) { boardSheet }
     }
 
-    private var topbar: some View {
-        HStack(spacing: 22) {
+    private func topbar(compact: Bool) -> some View {
+        GlassControls {
+        HStack(spacing: 16) {
             HStack(spacing: 9) {
-                Image(systemName: "square.on.square.fill").font(.system(size: 22, weight: .semibold)).foregroundStyle(Theme.accent)
-                Text("cliplet").font(.system(size: 24, weight: .bold, design: .rounded)).tracking(-1)
-            }.padding(.trailing, 9)
+                Image(systemName: "square.on.square.fill").font(.system(size: 21, weight: .semibold)).foregroundStyle(Theme.accent)
+                if !compact {
+                    Text("cliplet").font(.system(size: 23, weight: .bold, design: .rounded)).tracking(-0.7)
+                }
+            }.fixedSize().padding(.trailing, compact ? 0 : 8)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 7) {
                     tab("剪切板历史", icon: "clock.arrow.circlepath", id: "history", color: Theme.accent)
@@ -58,24 +74,35 @@ struct ClipboardView: View {
                             .contextMenu { Button("删除分组（保留内容）", role: .destructive) { store.deleteBoard(board) } }
                     }
                     Button { showBoard = true } label: {
-                        Image(systemName: "plus").font(.system(size: 12, weight: .medium)).frame(width: 28, height: 30)
+                        Image(systemName: "plus").font(.system(size: 12, weight: .medium)).frame(width: 34, height: 34)
                     }.help("新建分组")
                 }
-            }
+                .padding(.horizontal, 4).padding(.vertical, 6)
+            }.frame(minWidth: compact ? 140 : 270)
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").font(.system(size: 13)).foregroundStyle(Theme.muted)
-                TextField("搜索你的剪切板…", text: $store.query).textFieldStyle(.plain).font(.system(size: 12)).focused($searchFocused)
+                TextField("搜索剪切板", text: $store.query).textFieldStyle(.plain).font(.system(size: 13)).focused($searchFocused)
                 if !store.query.isEmpty {
                     Button { store.query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.muted) }
                 } else { Keycap(text: "⌘ F") }
             }
-            .padding(.horizontal, 11).frame(width: 235, height: 34)
-            .background(.white.opacity(0.8), in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(Theme.ink.opacity(0.07), lineWidth: 1))
-            Button { showSettings = true } label: { Image(systemName: "gearshape").font(.system(size: 17)).foregroundStyle(Theme.muted) }.help("设置")
-            Button(action: dismiss) { Image(systemName: "xmark").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.muted) }.help("收起 · Esc")
+            .padding(.horizontal, 13).frame(width: compact ? 186 : 254, height: 36)
+            .modifier(GlassControlSurface())
+            .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(searchFocused ? Theme.accent.opacity(0.8) : .clear, lineWidth: 1.5).allowsHitTesting(false))
+            typeFilter
+            HStack(spacing: 8) {
+                Button(action: openSettings) {
+                    Image(systemName: "gearshape").font(.system(size: 15, weight: .medium)).frame(width: 36, height: 36)
+                        .modifier(GlassControlSurface())
+                }.help("设置").accessibilityLabel("设置")
+                Button(action: dismiss) {
+                    Image(systemName: "xmark").font(.system(size: 12, weight: .semibold)).frame(width: 36, height: 36)
+                        .modifier(GlassControlSurface())
+                }.help("收起 · Esc").accessibilityLabel("收起面板")
+            }
         }
-        .padding(.horizontal, 28).frame(height: 76)
+        .padding(.horizontal, PanelLayout.inset).frame(height: 70)
+        }
     }
     private func tab(_ title: String, icon: String, id: String, color: Color) -> some View {
         Button {
@@ -86,26 +113,13 @@ struct ClipboardView: View {
                 Image(systemName: icon).font(.system(size: icon == "circle.fill" ? 7 : 12, weight: .medium)).foregroundStyle(store.selection == id ? Theme.accent : color)
                 Text(title).font(.system(size: 12, weight: store.selection == id ? .semibold : .medium)).fixedSize()
             }
-            .foregroundStyle(store.selection == id ? Theme.accent : Theme.ink.opacity(0.7))
+            .foregroundStyle(store.selection == id ? Theme.ink : Theme.muted)
             .padding(.horizontal, 13).frame(height: 34)
-            .background(store.selection == id ? Color.white : .clear, in: RoundedRectangle(cornerRadius: 9))
-            .shadow(color: .black.opacity(store.selection == id ? 0.04 : 0), radius: 5, y: 2)
+            .modifier(GlassControlSurface(enabled: store.selection == id))
         }
+        .accessibilityAddTraits(store.selection == id ? .isSelected : [])
     }
-    private var heading: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 10) {
-                    Text(store.heading).font(.system(size: 21, weight: .semibold)).tracking(-0.6)
-                    if store.demo {
-                        Text("演示模式").font(.system(size: 9, weight: .medium)).foregroundStyle(Theme.accent)
-                            .padding(.horizontal, 7).padding(.vertical, 4).background(Theme.accent.opacity(0.1), in: Capsule())
-                    }
-                }
-                Text(store.query.isEmpty ? "\(store.filtered.count) 条内容  ·  随时找回，接着创造" : "找到 \(store.filtered.count) 条与「\(store.query)」相关的内容")
-                    .font(.system(size: 11)).foregroundStyle(Theme.muted)
-            }
-            Spacer()
+    private var typeFilter: some View {
             Menu {
                 Button("全部类型") { store.kindFilter = nil }
                 Divider()
@@ -116,21 +130,29 @@ struct ClipboardView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "line.3.horizontal.decrease")
                     Text(store.kindFilter?.label ?? "全部类型")
-                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
-                }.font(.system(size: 11)).foregroundStyle(Theme.ink.opacity(0.65))
-                    .padding(.horizontal, 12).padding(.vertical, 8).background(.white.opacity(0.65), in: Capsule())
-            }.menuStyle(.borderlessButton).fixedSize()
-        }.padding(.horizontal, 30).padding(.top, 22).padding(.bottom, 16)
+                    Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                }.font(.system(size: 12)).foregroundStyle(Theme.ink)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden)
+                .padding(.horizontal, 14).frame(height: 32)
+                .modifier(GlassControlSurface()).fixedSize()
     }
     private var cards: some View {
+        GeometryReader { geometry in
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 16) {
+                LazyHStack(spacing: 12) {
                     ForEach(Array(store.filtered.enumerated()), id: \.element.id) { index, clip in
-                        ClipCard(clip: clip, index: index, selected: store.selected?.id == clip.id, pin: { store.pin(clip) })
+                        ClipCard(clip: clip, index: index, selected: store.selected?.id == clip.id,
+                                 height: min(PanelLayout.cardHeight, max(150, geometry.size.height - 30)),
+                                 pin: { store.pin(clip) })
+                            .padding(.horizontal, 2)
                             .id(clip.id)
                             .onTapGesture(count: 2) { useClip(clip, false) }
                             .onTapGesture { store.selectedID = clip.id; searchFocused = false }
+                            .onHover { if $0 { selectHovered(clip.id) } }
+                            .onContinuousHover { phase in
+                                if case .active = phase { selectHovered(clip.id) }
+                            }
                             .contextMenu {
                                 Button("复制内容") { useClip(clip, false) }
                                 if !clip.text.isEmpty { Button("复制为纯文本") { useClip(clip, true) } }
@@ -145,23 +167,45 @@ struct ClipboardView: View {
                                 Button("删除", role: .destructive) { store.delete(clip) }
                             }
                     }
-                }.padding(.horizontal, 30).padding(.top, 4).padding(.bottom, 15)
+                }.padding(.top, 14).padding(.bottom, 16)
+                    .background(HorizontalWheelBridge(feedback: scrollFeedback))
             }
-            .onChange(of: store.selectedID) { _, id in
-                if let id { withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo(id) } }
+            .overlay(alignment: .bottom) { CardScrollIndicator(feedback: scrollFeedback).frame(height: 12) }
+            .padding(.horizontal, PanelLayout.inset - 2)
+            .onChange(of: store.selectionScrollRequest) { _, _ in
+                if let id = store.selectedID {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { proxy.scrollTo(id) }
+                }
+            }
+            .onChange(of: store.query) { _, _ in
+                if let id = store.filtered.first?.id { proxy.scrollTo(id, anchor: .leading) }
+            }
+            .onChange(of: store.selection) { _, _ in
+                if let id = store.filtered.first?.id { proxy.scrollTo(id, anchor: .leading) }
+            }
+            .onChange(of: store.kindFilter) { _, _ in
+                if let id = store.filtered.first?.id { proxy.scrollTo(id, anchor: .leading) }
             }
         }
+        }
+    }
+    private func selectHovered(_ id: UUID) {
+        let location = NSEvent.mouseLocation
+        // Scrolling under a stationary pointer must not steal keyboard selection.
+        guard location != lastHoverLocation else { return }
+        lastHoverLocation = location
+        store.selectedID = id
     }
     private var emptyState: some View {
         HStack(spacing: 34) {
             ZStack {
                 RoundedRectangle(cornerRadius: 14).fill(Theme.accent.opacity(0.12)).frame(width: 110, height: 130).rotationEffect(.degrees(-13)).offset(x: -12)
-                RoundedRectangle(cornerRadius: 14).fill(.white).frame(width: 110, height: 130).rotationEffect(.degrees(8)).shadow(color: Theme.ink.opacity(0.05), radius: 10, y: 4)
+                RoundedRectangle(cornerRadius: 14).fill(Theme.card).frame(width: 110, height: 130).rotationEffect(.degrees(8)).shadow(color: .black.opacity(0.05), radius: 10, y: 4)
                 Image(systemName: store.query.isEmpty ? "doc.on.clipboard" : "magnifyingglass").font(.system(size: 35, weight: .light)).foregroundStyle(Theme.accent)
             }
             VStack(alignment: .leading, spacing: 12) {
                 Text(store.query.isEmpty && store.kindFilter == nil ? (store.selection == "history" ? "从一次 ⌘C 开始。" : "把值得留下的，放在这里。") : "暂时没有找到内容").font(.system(size: 22, weight: .medium))
-                Text(store.query.isEmpty && store.kindFilter == nil ? (store.selection == "history" ? "复制文本、链接或图片，Cliplet 会为你记住。\n按 ⇧⌘V，随时唤回你的灵感。" : "在历史卡片上右键，收藏或移到这个分组。") : "试试其他关键词，或清除类型筛选。")
+                Text(store.query.isEmpty && store.kindFilter == nil ? (store.selection == "history" ? "复制文本、链接或图片，Cliplet 会为你记住。\n按 \(store.hotKey.display)，随时唤回你的灵感。" : "在历史卡片上右键，收藏或移到这个分组。") : "试试其他关键词，或清除类型筛选。")
                     .font(.system(size: 12)).foregroundStyle(Theme.muted).lineSpacing(6)
                 if !store.query.isEmpty || store.kindFilter != nil {
                     Button("清除筛选") { store.query = ""; store.kindFilter = nil }.foregroundStyle(Theme.accent)
@@ -171,12 +215,14 @@ struct ClipboardView: View {
     }
     private var footer: some View {
         HStack(spacing: 8) {
+            Text("\(store.filtered.count) 条内容").monospacedDigit()
+            Text("·")
             Button { store.paused.toggle() } label: {
                 HStack(spacing: 6) {
                     Circle().fill(store.paused ? Color.orange : Color(hex: "88AC97")).frame(width: 5, height: 5)
                     Text(store.demo ? "示例内容 · 不记录剪切板" : (store.paused ? "已暂停记录" : "正在记录"))
                 }
-            }.help(store.paused ? "点击继续记录" : "点击暂停记录")
+            }.help(store.paused ? "点击继续记录" : "点击暂停记录").disabled(store.demo)
             Text("·").padding(.horizontal, 3)
             Image(systemName: "internaldrive").font(.system(size: 10))
             Text("仅保存在本机")
@@ -186,16 +232,22 @@ struct ClipboardView: View {
                 Text(error).lineLimit(1).help(error)
             } else if let toast = store.toast {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(Color(hex: "78A28B"))
-                Text(toast).foregroundStyle(Theme.ink)
+                Text(toast).foregroundStyle(Theme.ink).lineLimit(1).help(toast)
             } else {
-                Keycap(text: "← →"); Text("选择").padding(.trailing, 10)
-                Keycap(text: "空格"); Text("预览").padding(.trailing, 10)
-                Keycap(text: "↵"); Text(store.directPaste ? "粘贴" : "复制").padding(.trailing, 10)
-                Keycap(text: "⌘ 1–9"); Text("快速取用")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Keycap(text: "← →"); Text("选择").padding(.trailing, 8)
+                        Keycap(text: "空格"); Text("预览").padding(.trailing, 8)
+                        Keycap(text: "↵"); Text(effectiveDirectPaste ? "粘贴" : "复制").padding(.trailing, 8)
+                        Keycap(text: "⌘ 1–9"); Text("快速取用")
+                    }.fixedSize()
+                    HStack(spacing: 8) { Keycap(text: "↵"); Text(effectiveDirectPaste ? "粘贴" : "复制"); Keycap(text: "Esc"); Text("收起") }.fixedSize()
+                }
             }
-        }.font(.system(size: 10)).foregroundStyle(Theme.muted)
-            .padding(.horizontal, 30).frame(height: 43)
-            .background(.white.opacity(0.28))
+        }.font(.system(size: 11)).foregroundStyle(Theme.muted)
+            .padding(.horizontal, PanelLayout.inset).frame(height: 42)
+            .overlay(alignment: .top) { Divider().padding(.horizontal, PanelLayout.inset) }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: store.toast)
     }
     private var boardSheet: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -219,45 +271,60 @@ struct ClipCard: View {
     let clip: Clip
     let index: Int
     let selected: Bool
+    var height: CGFloat = PanelLayout.cardHeight
     var pin: () -> Void
-    @State private var hovered = false
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.demoReducedEffects) private var demoReducedEffects
+    @Environment(\.colorSchemeContrast) private var contrast
+    private var reduceMotion: Bool { systemReduceMotion || demoReducedEffects }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 9) {
                 sourceIcon
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(clip.source).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-                    Text(clip.kind.label).font(.system(size: 9)).opacity(0.8)
+                    Text(clip.source).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+                    Text(clip.kind.label).font(.system(size: 10)).opacity(0.85)
                 }
                 Spacer()
                 Button(action: pin) {
-                    Image(systemName: clip.isPinned ? "pin.fill" : "pin").font(.system(size: 11))
-                        .opacity(clip.isPinned || hovered ? 1 : 0.45).frame(width: 23, height: 27)
-                }.help(clip.isPinned ? "取消收藏" : "收藏")
-            }.foregroundStyle(.white).padding(.horizontal, 15).frame(height: 61)
+                    Image(systemName: clip.isPinned ? "pin.fill" : "pin").font(.system(size: 12))
+                        .opacity(clip.isPinned || selected ? 1 : 0.65).frame(width: 28, height: 30)
+                }.help(clip.isPinned ? "取消收藏" : "收藏").accessibilityLabel(clip.isPinned ? "取消收藏" : "收藏")
+            }.foregroundStyle(Theme.headerInk).padding(.horizontal, 15).frame(height: 60)
                 .background(LinearGradient(colors: [Theme.color(clip.kind), Theme.color(clip.kind).opacity(0.88)], startPoint: .topLeading, endPoint: .bottomTrailing))
-            content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).clipped()
+            content.frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(height: max(0, height - 94), alignment: .topLeading).clipped()
             HStack(spacing: 5) {
-                Text(clip.createdAt, style: .relative).lineLimit(1)
+                TimelineView(.periodic(from: clip.createdAt, by: 60)) { _ in
+                    Text(clip.createdAt.formatted(.relative(presentation: .named, unitsStyle: .abbreviated)))
+                        .lineLimit(1).help(clip.createdAt.formatted())
+                }
                 Spacer()
                 if clip.kind == .text || clip.kind == .code { Text("\(clip.text.count) 字符") }
                 else { Text(clip.kind == .file ? "\(clip.fileURLs.count) 个文件" : clip.kind.label) }
                 if index < 9 {
-                    Text("⌘\(index + 1)").font(.system(size: 9, weight: .medium)).padding(.leading, 6).opacity(selected ? 1 : 0.5)
+                    Text("⌘\(index + 1)").font(.system(size: 10, weight: .medium)).padding(.leading, 6)
                 }
-            }.font(.system(size: 9)).foregroundStyle(Theme.muted).padding(.horizontal, 14).frame(height: 32)
+            }.font(.system(size: 10)).foregroundStyle(Theme.muted).padding(.horizontal, 14).frame(height: 34)
         }
-        .frame(width: 234, height: 260)
-        .background(.white)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(selected ? Theme.accent : Theme.ink.opacity(0.05), lineWidth: selected ? 2 : 1))
-        .shadow(color: Theme.ink.opacity(selected ? 0.08 : 0.035), radius: selected ? 8 : 4, y: 4)
-        .offset(y: hovered ? -2 : 0)
-        .animation(.easeOut(duration: 0.15), value: hovered)
-        .onHover { hovered = $0 }
+        .frame(width: PanelLayout.cardWidth, height: height)
+        .background(Theme.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Theme.separator.opacity(contrast == .increased ? 1 : 0.5), lineWidth: 0.5)
+                .opacity(selected ? 0 : 1)
+            // The ring's inner edge coincides with the card's outer edge.
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Theme.accent, lineWidth: 2)
+                .padding(-2).opacity(selected ? 1 : 0)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: selected)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(clip.kind.label)，\(clip.source)，\(clip.title)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
     private var sourceIcon: some View {
         Group {
@@ -288,7 +355,7 @@ struct ClipCard: View {
                 Text(clip.text).font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(3).lineSpacing(3)
             }.padding(18)
         case .image:
-            if let image = clip.image { Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity).background(Color(hex: "F2F0ED")) }
+            if let image = clip.image { Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.panel) }
             else { Label("图片无法预览", systemImage: "photo").padding() }
         case .file:
             VStack(alignment: .leading, spacing: 12) {
@@ -300,9 +367,9 @@ struct ClipCard: View {
                     .font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(2)
             }.padding(18)
         case .code:
-            Text(String(clip.text.prefix(1200))).font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(Color(hex: "77628E")).lineSpacing(5).padding(17)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(Color(hex: "FAF8FC"))
+            Text(String(clip.text.prefix(1200))).font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundStyle(Theme.codeInk).lineSpacing(5).padding(17)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background(Theme.color(.code).opacity(0.07))
         case .text:
             Text(String(clip.text.prefix(1600))).font(.system(size: 12)).lineSpacing(7).foregroundStyle(Theme.ink.opacity(0.83)).padding(18)
         }
@@ -342,10 +409,12 @@ struct ClipDetail: View {
 
 struct SettingsView: View {
     @ObservedObject var store: ClipboardStore
-    @Environment(\.dismiss) private var dismiss
+    var dismiss: () -> Void
     @State private var confirmClear = false
     @State private var loginEnabled = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
+    @ObservedObject private var permission = AccessibilityPermission.shared
+    private var accessibilityGranted: Bool { permission.isGranted }
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             HStack {
@@ -356,7 +425,16 @@ struct SettingsView: View {
             }
             Form {
                 Section("使用习惯") {
-                    LabeledContent("唤出剪切板") { Text("⇧ ⌘ V").font(.system(.body, design: .monospaced)) }
+                    HStack(alignment: .center) {
+                        Text("唤出剪切板")
+                        Spacer()
+                        ShortcutRecorder(shortcut: $store.hotKey).frame(width: 132, height: 28)
+                    }.frame(height: 32)
+                    Text("点击按键框后输入新组合键；至少包含一个修饰键。按 Delete 恢复 ⇧⌘V，按 Esc 取消。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let shortcutError = store.shortcutError {
+                        Text(shortcutError).font(.caption).foregroundStyle(.orange)
+                    }
                     Toggle("登录时启动", isOn: $loginEnabled).onChange(of: loginEnabled) { _, value in
                         do {
                             if value { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -364,13 +442,29 @@ struct SettingsView: View {
                         } catch { loginError = error.localizedDescription; loginEnabled = SMAppService.mainApp.status == .enabled }
                     }
                     if let loginError { Text(loginError).font(.caption).foregroundStyle(.orange) }
-                    Toggle("直接粘贴到原应用", isOn: $store.directPaste)
+                    Toggle("直接粘贴到原应用", isOn: Binding(
+                        get: { AccessibilityPermission.effectiveEnabled(requested: store.directPaste, granted: accessibilityGranted) },
+                        set: { enabled in
+                            store.directPaste = enabled
+                            if enabled && !permission.refresh() { permission.request() }
+                        }))
                     HStack {
-                        Text("默认只复制；直接粘贴需要辅助功能权限。").font(.caption).foregroundStyle(.secondary)
+                        Text(accessibilityGranted ? (store.directPaste ? "已授权，取用卡片将粘贴到原应用。" : "已授权；打开上方开关后自动粘贴。") : (store.directPaste ? "未授权 · 等待授权后启用，当前仅复制。" : "未授权 · 当前仅复制。"))
+                            .font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button("授权…") {
-                            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-                            _ = AXIsProcessTrustedWithOptions(options)
+                        Button(accessibilityGranted ? "检查权限" : "授权并启用…") {
+                            if !accessibilityGranted { store.directPaste = true; permission.request() }
+                            else { permission.refresh() }
+                        }
+                    }
+                    if !accessibilityGranted && store.directPaste {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("当前应用未获授权。若系统中已开启 Cliplet，请移除旧条目后重新添加当前应用，再重启 Cliplet。")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("在 Finder 中显示当前应用") {
+                                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                            }
+                            Button("取消等待授权") { store.directPaste = false }
                         }
                     }
                 }
@@ -387,7 +481,8 @@ struct SettingsView: View {
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
             }
-        }.padding(24).frame(width: 540, height: 580)
+        }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { permission.refresh() }
         .alert("清空剪切板历史？", isPresented: $confirmClear) {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { store.clearHistory() }

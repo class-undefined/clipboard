@@ -4,6 +4,31 @@ import Combine
 @testable import Cliplet
 
 final class ClipletTests: XCTestCase {
+    func testHotKeyDisplayAndCoding() throws {
+        let shortcut = HotKeyShortcut(keyCode: 8,
+                                      modifiers: HotKeyShortcut.control | HotKeyShortcut.option | HotKeyShortcut.shift | HotKeyShortcut.command,
+                                      key: "C")
+        XCTAssertEqual(shortcut.display, "⌃⌥⇧⌘C")
+        XCTAssertEqual(try JSONDecoder().decode(HotKeyShortcut.self, from: JSONEncoder().encode(shortcut)), shortcut)
+        XCTAssertEqual(HotKeyShortcut.default.display, "⇧⌘V")
+    }
+
+    @MainActor func testHotKeyPersistsInPreferences() async {
+        let defaults = UserDefaults.standard
+        let previous = defaults.data(forKey: "hotKey")
+        defer {
+            if let previous { defaults.set(previous, forKey: "hotKey") }
+            else { defaults.removeObject(forKey: "hotKey") }
+        }
+        defaults.removeObject(forKey: "hotKey")
+        let first = ClipboardStore(demo: true, monitor: false)
+        XCTAssertEqual(first.hotKey, .default)
+        let custom = HotKeyShortcut(keyCode: 8, modifiers: HotKeyShortcut.control | HotKeyShortcut.option, key: "C")
+        first.hotKey = custom
+        let restored = ClipboardStore(demo: true, monitor: false)
+        XCTAssertEqual(restored.hotKey, custom)
+    }
+
     @MainActor func testLiveMonitorPauseAndResume() async throws {
         let pb = NSPasteboard.withUniqueName()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

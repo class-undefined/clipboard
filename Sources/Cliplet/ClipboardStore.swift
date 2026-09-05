@@ -9,11 +9,20 @@ final class ClipboardStore: ObservableObject {
     @Published var selection = "history"
     @Published var kindFilter: ClipKind?
     @Published var selectedID: UUID?
+    @Published private(set) var selectionScrollRequest = 0
     @Published var toast: String?
     @Published var paused = false {
         didSet { lastChange = monitoredPasteboard.changeCount }
     }
     @Published var storageError: String?
+    @Published var shortcutError: String?
+    @Published var hotKey: HotKeyShortcut = ClipboardStore.loadHotKey() {
+        didSet {
+            if let data = try? JSONEncoder().encode(hotKey) {
+                UserDefaults.standard.set(data, forKey: "hotKey")
+            }
+        }
+    }
     @Published var directPaste = UserDefaults.standard.bool(forKey: "directPaste") {
         didSet { UserDefaults.standard.set(directPaste, forKey: "directPaste") }
     }
@@ -29,6 +38,12 @@ final class ClipboardStore: ObservableObject {
     private var toastTask: Task<Void, Never>?
     private let ioQueue = DispatchQueue(label: "com.cliplet.storage", qos: .utility)
     private var canSave = true
+
+    private static func loadHotKey() -> HotKeyShortcut {
+        guard let data = UserDefaults.standard.data(forKey: "hotKey"),
+              let shortcut = try? JSONDecoder().decode(HotKeyShortcut.self, from: data) else { return .default }
+        return shortcut
+    }
 
     init(demo: Bool = false, archiveURL: URL? = nil, monitor: Bool = true, pasteboard: NSPasteboard = .general) {
         self.demo = demo
@@ -56,11 +71,6 @@ final class ClipboardStore: ObservableObject {
             return boardMatches && (kindFilter == nil || clip.kind == kindFilter) &&
                 (query.isEmpty || "\(clip.text) \(clip.title) \(clip.source)".localizedCaseInsensitiveContains(query))
         }
-    }
-    var heading: String {
-        if selection == "history" { return "每一次复制，都在这里。" }
-        if selection == "pinned" { return "好用的内容，留在手边。" }
-        return boards.first(where: { $0.id.uuidString == selection })?.name ?? "剪切板"
     }
     var selected: Clip? { filtered.first(where: { $0.id == selectedID }) ?? filtered.first }
     func capture() {
@@ -148,6 +158,7 @@ final class ClipboardStore: ObservableObject {
         guard !list.isEmpty else { return }
         let index = list.firstIndex(where: { $0.id == selectedID }) ?? 0
         selectedID = list[max(0, min(list.count - 1, index + delta))].id
+        selectionScrollRequest &+= 1
     }
     func notify(_ message: String) {
         toastTask?.cancel()

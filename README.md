@@ -2,7 +2,9 @@
 
 一个借鉴 [Paste](https://pasteapp.io/help/paste-on-mac) 视觉与交互方式的原生 macOS 剪切板应用。SwiftUI + AppKit 实现，无第三方依赖。
 
-底部悬浮面板、磨砂背景、横向彩色卡片、收藏和自定义分组，中文界面。菜单栏常驻，按 **⇧⌘V** 随时打开。
+全屏宽度的底部面板、原生磨砂背景、横向彩色卡片、收藏和自定义分组，中文界面。菜单栏常驻，默认按 **⇧⌘V** 随时打开，可在设置中修改。
+
+macOS 26+ 的导航和操作控件采用原生 Liquid Glass，macOS 14–15 回退为原生磨砂材质。支持系统明暗外观；悬停卡片切换选中边框，不产生浮起或缩放。系统开启减少动态效果或降低透明度时，相应动画与透明效果会降级。
 
 设计决策、架构、UI 审美、布局规范与实现过程见 [PLAN.md](PLAN.md)；已完成及待完成的验证见 [验证记录](docs/VERIFICATION.md)。
 
@@ -10,11 +12,23 @@
 
 ## 运行
 
-要求 macOS 14+，构建需要 Xcode / Swift 5.9+。
+运行要求 macOS 14+；构建需要 Xcode 26+（包含 macOS 26 SDK），Package 使用 Swift tools 5.9。
 
 ```sh
 ./scripts/build-app.sh
 open dist/Cliplet.app
+```
+
+生成可分发的 DMG 安装镜像：
+
+```sh
+./scripts/build-dmg.sh
+```
+
+默认输出 `dist/Cliplet-<版本>-<架构>.dmg`，镜像内包含 `Cliplet.app` 和 Applications 快捷方式。也可以指定输出路径：
+
+```sh
+./scripts/build-dmg.sh dist/Cliplet.dmg
 ```
 
 也可以直接打开已构建的 `dist/Cliplet.app`。日常使用建议将它移动到 `/Applications`，再在设置中开启登录启动。应用默认不显示 Dock 图标，点击菜单栏的叠方块图标打开；右键图标可暂停记录或退出。
@@ -39,13 +53,15 @@ open dist/Cliplet.app --args --demo
 - 搜索内容、文件名、链接域名、来源应用；按内容类型筛选。
 - 收藏、自定义分组、移入/移出分组、删除条目。
 - 单击选择，双击复制，空格预览，右键操作。
+- 鼠标悬停切换选中卡片；方向键选择独立控制滚动，避免悬停导致卡片跳动。
 - 本地持久化、暂停记录、应用排除列表、登录启动。
+- 支持录制并持久化自定义全局唤出快捷键；冲突时保留原快捷键。
 - 可选直接粘贴到唤出面板前的应用，需要用户自行开启辅助功能权限。未授权时仍可以正常复制。
 - 损坏的历史文件不会被覆盖，读取或写入失败会在界面中提示。
 
 | 快捷键 | 操作 |
 | --- | --- |
-| ⇧⌘V | 全局打开 / 收起 |
+| ⇧⌘V（默认，可修改） | 全局打开 / 收起 |
 | ⌘F | 搜索 |
 | ← / → | 选择相邻卡片（搜索框不在编辑时） |
 | Return | 复制所选内容，或按设置直接粘贴 |
@@ -80,6 +96,8 @@ swift test
 open dist/Cliplet.app --args --demo --snapshot "$PWD/docs/preview.png"
 ```
 
+演示模式还支持 `--demo-dark` 检查深色外观、`--demo-compact` 检查 800 × 392 pt 紧凑布局、`--demo-reduced-effects` 检查应用的低透明度 / 无动画降级。测试前退出其他实例；这些选项不修改系统设置。UI 调整依据与检查结果见 [UI 审理记录](docs/UI-REVIEW.md)。
+
 ## 代码
 
 - `Clip.swift`：数据模型、类型识别、剪切板解析。
@@ -87,3 +105,38 @@ open dist/Cliplet.app --args --demo --snapshot "$PWD/docs/preview.png"
 - `ClipboardView.swift`：悬浮面板、卡片、预览和设置。
 - `App.swift`：菜单栏、窗口、全局快捷键、直接粘贴。
 - `scripts/build-app.sh`：Release 构建、应用图标、`.app` 打包。
+- `scripts/build-dmg.sh`：构建应用并生成、校验压缩 DMG 安装镜像。
+
+
+### 设置与关于
+
+点击齿轮或按 ⌘, 打开屏幕居中的独立设置窗口。在「关于」页查看版本、作者 class-undefined 和 GitHub 链接；菜单栏右键也提供设置与关于入口。GitHub 头像缓存在 `~/Library/Caches/Cliplet/github-avatar.json`，7 天过期，离线保留旧头像。此网络请求不涉及剪切板内容。
+
+卡片支持鼠标垂直滚轮横向浏览，也保留触控板横向滚动；3 pt 细滚动条在运动时淡入，停止后延迟淡出，支持拖拽。数量移到底部，卡片视口左右固定留白 28 pt。
+
+
+### 更新后保留辅助功能授权
+
+当前默认是 ad-hoc 本地签名，其指定要求绑定代码哈希，修改代码重新构建后可能使旧授权失效。固定 Bundle ID 和安装路径不足以解决签名身份变化。请配置钥匙串中的固定代码签名证书，并在后续所有版本中使用同一签名身份与 Bundle ID：
+
+```sh
+CLIPLET_SIGNING_IDENTITY='Developer ID Application: Your Name (TEAMID)' ./scripts/build-dmg.sh
+```
+
+指定证书不可用时构建失败，不会静默回退到临时签名。首次从 ad-hoc 切换为证书签名仍需重新授权；此环境未安装签名证书，因此尚未完成证书签名升级的权限保留验证。
+
+直接粘贴开关显示的是“偏好已启用且当前进程已获授权”。系统撤销授权时开关关闭、底栏显示复制；请求授权期间显示等待状态，可取消等待。应用每秒及重新激活时检查辅助功能与事件发送权限，真正发送按键前再次检查。
+
+
+### 免费的本地自签名（class-undefined）
+
+无需 Developer ID 也可为自用应用建立固定签名身份：
+
+```sh
+./scripts/setup-local-signing.sh
+./scripts/build-dmg.sh
+```
+
+初始化脚本创建有效期 10 年、仅用于代码签名的 `class-undefined` 证书，私钥导入登录钥匙串，只允许 codesign 使用；证书的用户信任限于 codeSign 策略。系统可能要求你在钥匙串窗口中确认。构建通过保存的 SHA-1 证书指纹定位身份，避免与同名 HTTPS 证书混淆，之后自动复用。私钥不写入仓库；请通过钥匙串访问安全备份证书及私钥。
+
+公共证书和指纹位于 `~/Library/Application Support/Cliplet/Signing/`。不要删除后重新生成：同名新证书也是新身份。自签名不提供 Apple 的 Developer ID / 公证分发信誉；首次从 ad-hoc 切换后需重新授权，之后保持证书和 Bundle ID 一致。跨更新权限保留仍须在当前 macOS 完成一次实际授权后验证。

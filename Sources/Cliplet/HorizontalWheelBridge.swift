@@ -8,7 +8,9 @@ struct HorizontalWheelBridge: NSViewRepresentable {
         view.feedback = feedback
         return view
     }
-    func updateNSView(_ nsView: WheelView, context: Context) {}
+    func updateNSView(_ nsView: WheelView, context: Context) {
+        nsView.feedback = feedback
+    }
     static func dismantleNSView(_ nsView: WheelView, coordinator: ()) { nsView.stop() }
 
     final class WheelView: NSView {
@@ -31,6 +33,7 @@ struct HorizontalWheelBridge: NSViewRepresentable {
                 viewport.scroll(to: NSPoint(x: max(0, document.frame.width - viewport.bounds.width) * fraction, y: viewport.bounds.minY))
                 scroll.reflectScrolledClipView(viewport)
             }
+            updateFeedback()
         }
         private func updateFeedback() {
             guard let scroll = enclosingScrollView, let document = scroll.documentView else { return }
@@ -77,12 +80,14 @@ struct HorizontalWheelBridge: NSViewRepresentable {
 
 @MainActor
 final class CardScrollFeedback: ObservableObject {
+    @Published private(set) var offset: CGFloat = 0
     @Published var visible = false
     @Published var fraction: CGFloat = 0
     @Published var proportion: CGFloat = 1
     var seek: ((CGFloat) -> Void)?
     private var hideTask: Task<Void, Never>?
     func update(offset: CGFloat, viewport: CGFloat, content: CGFloat) {
+        if self.offset != offset { self.offset = offset }
         proportion = min(1, viewport / max(1, content))
         fraction = min(1, max(0, offset / max(1, content - viewport)))
         visible = proportion < 1

@@ -122,16 +122,16 @@ final class ClipletTests: XCTestCase {
         XCTAssertEqual(store.clips.count, 2)
         XCTAssertTrue(store.clips.allSatisfy { $0.isPinned || $0.boardID != nil })
     }
-    @MainActor func testRetentionEvictsOldHistoryButNotPins() async {
+    @MainActor func testInsertionNoLongerEvictsAtLegacyCountLimit() async {
         let store = ClipboardStore(demo: true, monitor: false)
         store.clips = (0..<300).map { .sample("item \($0)", source: "Test") }
         store.clips[299].isPinned = true
         let pinnedID = store.clips[299].id
         store.insert(.sample("new", source: "Test"))
-        XCTAssertEqual(store.clips.count, 300)
+        XCTAssertEqual(store.clips.count, 301)
         XCTAssertEqual(store.clips.first?.text, "new")
         XCTAssertTrue(store.clips.contains { $0.id == pinnedID })
-        XCTAssertFalse(store.clips.contains { $0.text == "item 298" })
+        XCTAssertTrue(store.clips.contains { $0.text == "item 298" })
     }
     @MainActor func testArchiveRoundTrip() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -146,7 +146,7 @@ final class ClipletTests: XCTestCase {
         let restored = ClipboardStore(archiveURL: url, monitor: false)
         XCTAssertEqual(restored.clips, store.clips)
         XCTAssertEqual(restored.boards, store.boards)
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.deletingPathExtension().appendingPathExtension("sqlite").path)
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
     }
     @MainActor func testRichTextAndPlainCopyRoundTrip() async throws {

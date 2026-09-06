@@ -52,7 +52,9 @@ struct ClipboardView: View {
         .onChange(of: store.query) { _, _ in store.selectedID = store.filtered.first?.id }
         .onChange(of: store.selection) { _, _ in store.selectedID = store.filtered.first?.id }
         .onChange(of: store.kindFilter) { _, _ in store.selectedID = store.filtered.first?.id }
-        .sheet(item: $preview) { clip in ClipDetail(clip: clip, copy: { useClip(clip, false) }) }
+        .sheet(item: $preview) { clip in
+            if let full = store.fullClip(clip) { ClipDetail(clip: full, copy: { useClip(clip, false) }) }
+        }
         .sheet(isPresented: $showBoard) { boardSheet }
     }
 
@@ -138,34 +140,39 @@ struct ClipboardView: View {
     }
     private var cards: some View {
         GeometryReader { geometry in
+        let list = store.filtered
+        let height = min(PanelLayout.cardHeight, max(150, geometry.size.height - 30))
+        let range = CardRenderWindow.range(offset: scrollFeedback.offset,
+            viewport: max(0, geometry.size.width - 2 * (PanelLayout.inset - 2)), count: list.count)
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
-                    ForEach(Array(store.filtered.enumerated()), id: \.element.id) { index, clip in
-                        ClipCard(clip: clip, index: index, selected: store.selected?.id == clip.id,
-                                 height: min(PanelLayout.cardHeight, max(150, geometry.size.height - 30)),
-                                 pin: { store.pin(clip) })
-                            .padding(.horizontal, 2)
-                            .id(clip.id)
-                            .onTapGesture(count: 2) { useClip(clip, false) }
-                            .onTapGesture { store.selectedID = clip.id; searchFocused = false }
-                            .onHover { if $0 { selectHovered(clip.id) } }
-                            .onContinuousHover { phase in
-                                if case .active = phase { selectHovered(clip.id) }
-                            }
-                            .contextMenu {
-                                Button("复制内容") { useClip(clip, false) }
-                                if !clip.text.isEmpty { Button("复制为纯文本") { useClip(clip, true) } }
-                                Button("预览") { preview = clip }
-                                Divider()
-                                Button(clip.isPinned ? "取消收藏" : "收藏") { store.pin(clip) }
-                                Menu("移到分组") {
-                                    Button("不分组") { store.move(clip, to: nil) }
-                                    ForEach(store.boards) { board in Button(board.name) { store.move(clip, to: board.id) } }
+                HStack(spacing: CardRenderWindow.spacing) {
+                    ForEach(Array(list.enumerated()), id: \.element.id) { index, clip in
+                        WindowedCardSlot(active: range.contains(index), height: height) {
+                            ClipCard(clip: clip, index: index, selected: store.selected?.id == clip.id,
+                                     height: height,
+                                     pin: { store.pin(clip) })
+                                .padding(.horizontal, 2)
+                                .onTapGesture(count: 2) { useClip(clip, false) }
+                                .onTapGesture { store.selectedID = clip.id; searchFocused = false }
+                                .onHover { if $0 { selectHovered(clip.id) } }
+                                .onContinuousHover { phase in
+                                    if case .active = phase { selectHovered(clip.id) }
                                 }
-                                Divider()
-                                Button("删除", role: .destructive) { store.delete(clip) }
-                            }
+                                .contextMenu {
+                                    Button("复制内容") { useClip(clip, false) }
+                                    if !clip.text.isEmpty { Button("复制为纯文本") { useClip(clip, true) } }
+                                    Button("预览") { preview = clip }
+                                    Divider()
+                                    Button(clip.isPinned ? "取消收藏" : "收藏") { store.pin(clip) }
+                                    Menu("移到分组") {
+                                        Button("不分组") { store.move(clip, to: nil) }
+                                        ForEach(store.boards) { board in Button(board.name) { store.move(clip, to: board.id) } }
+                                    }
+                                    Divider()
+                                    Button("删除", role: .destructive) { store.delete(clip) }
+                                }
+                        }.id(clip.id)
                     }
                 }.padding(.top, 14).padding(.bottom, 16)
                     .background(HorizontalWheelBridge(feedback: scrollFeedback))
@@ -215,7 +222,14 @@ struct ClipboardView: View {
     }
     private var footer: some View {
         HStack(spacing: 8) {
-            Text("\(store.filtered.count) 条内容").monospacedDigit()
+            Text("\(store.demo ? store.filtered.count : store.totalCount) 条内容").monospacedDigit()
+            if !store.demo && (store.hasPreviousPage || store.hasNextPage) {
+                Button { store.previousPage() } label: { Image(systemName: "chevron.left") }
+                    .disabled(!store.hasPreviousPage).help("上一页")
+                Text("\(store.pageOffset / ClipboardStore.pageSize + 1) / \((store.totalCount + ClipboardStore.pageSize - 1) / ClipboardStore.pageSize)").monospacedDigit()
+                Button { store.nextPage() } label: { Image(systemName: "chevron.right") }
+                    .disabled(!store.hasNextPage).help("下一页")
+            }
             Text("·")
             Button { store.paused.toggle() } label: {
                 HStack(spacing: 6) {
@@ -273,6 +287,9 @@ struct ClipCard: View {
     let selected: Bool
     var height: CGFloat = PanelLayout.cardHeight
     var pin: () -> Void
+    @State private var thumbnail: NSImage?
+    @State private var appIcon: NSImage?
+    @State private var fileIcon: NSImage?
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @Environment(\.demoReducedEffects) private var demoReducedEffects
     @Environment(\.colorSchemeContrast) private var contrast
@@ -302,7 +319,7 @@ struct ClipCard: View {
                 }
                 Spacer()
                 if clip.kind == .text || clip.kind == .code { Text("\(clip.text.count) 字符") }
-                else { Text(clip.kind == .file ? "\(clip.fileURLs.count) 个文件" : clip.kind.label) }
+                else { Text(clip.kind == .file ? "\(clip.fileCount) 个文件" : clip.kind.label) }
                 if index < 9 {
                     Text("⌘\(index + 1)").font(.system(size: 10, weight: .medium)).padding(.leading, 6)
                 }
@@ -325,11 +342,19 @@ struct ClipCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(clip.kind.label)，\(clip.source)，\(clip.title)")
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .task(id: clip.id) { thumbnail = clip.image }
+        .task(id: clip.bundleID) {
+            appIcon = clip.bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
+                .map { NSWorkspace.shared.icon(forFile: $0.path) }
+        }
+        .task(id: clip.fileURLs.first) {
+            fileIcon = clip.fileURLs.first.map { NSWorkspace.shared.icon(forFile: $0.path) }
+        }
     }
     private var sourceIcon: some View {
         Group {
-            if let bundle = clip.bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundle) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().interpolation(.high)
+            if let appIcon {
+                Image(nsImage: appIcon).resizable().interpolation(.high)
             } else {
                 Image(systemName: clip.kind.symbol).font(.system(size: 15, weight: .medium)).frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 7))
@@ -355,15 +380,15 @@ struct ClipCard: View {
                 Text(clip.text).font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(3).lineSpacing(3)
             }.padding(18)
         case .image:
-            if let image = clip.image { Image(nsImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.panel) }
+            if let thumbnail { Image(nsImage: thumbnail).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.panel) }
             else { Label("图片无法预览", systemImage: "photo").padding() }
         case .file:
             VStack(alignment: .leading, spacing: 12) {
-                if let url = clip.fileURLs.first {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 52, height: 52)
+                if let fileIcon {
+                    Image(nsImage: fileIcon).resizable().frame(width: 52, height: 52)
                 }
                 Text(clip.title).font(.system(size: 15, weight: .medium)).lineLimit(2)
-                Text(clip.fileURLs.count > 1 ? "以及另外 \(clip.fileURLs.count - 1) 个文件" : clip.fileURLs.first?.deletingLastPathComponent().path ?? "")
+                Text(clip.fileCount > 1 ? "以及另外 \(clip.fileCount - 1) 个文件" : clip.fileURLs.first?.deletingLastPathComponent().path ?? "")
                     .font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(2)
             }.padding(18)
         case .code:
@@ -469,10 +494,14 @@ struct SettingsView: View {
                     }
                 }
                 Section("隐私与存储") {
+                    Picker("自动清理历史", selection: $store.retention) {
+                        ForEach(HistoryRetention.allCases) { period in Text(period.label).tag(period) }
+                    }
+                    Text("按最后复制时间清理，默认一个月；更改周期后立即生效。收藏和分组内容保留。").font(.caption).foregroundStyle(.secondary)
                     Toggle("暂停剪切板记录", isOn: $store.paused)
                     Text("忽略以下应用（Bundle ID，每行一个）").font(.caption).foregroundStyle(.secondary)
                     TextEditor(text: $store.excludedApps).font(.system(size: 11, design: .monospaced)).frame(height: 63)
-                    Text("仅本地保存，最多 300 条 / 64 MB。收藏与分组内容不自动清理。单次超过 20 MB 的内容不记录；跳过带有敏感标记的内容。").font(.caption).foregroundStyle(.secondary)
+                    Text("仅本地保存，列表分页加载，完整内容按需读取。永不清理时历史会持续占用磁盘。单次超过 20 MB 的内容不记录；跳过带有敏感标记的内容。").font(.caption).foregroundStyle(.secondary)
                     Button("清空未收藏的历史…", role: .destructive) { confirmClear = true }
                 }
             }.formStyle(.grouped)

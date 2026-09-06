@@ -6,7 +6,8 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "Cliplet", targets: ["Cliplet"])],
     targets: [
-        .executableTarget(name: "Cliplet"),
+        .systemLibrary(name: "CSQLite"),
+        .executableTarget(name: "Cliplet", dependencies: ["CSQLite"]),
         .testTarget(name: "ClipletTests", dependencies: ["Cliplet"])
     ]
 )

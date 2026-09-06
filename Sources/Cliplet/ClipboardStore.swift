@@ -5,9 +5,9 @@ import Combine
 final class ClipboardStore: ObservableObject {
     @Published var clips: [Clip] = []
     @Published var boards: [Pinboard] = []
-    @Published var query = ""
-    @Published var selection = "history"
-    @Published var kindFilter: ClipKind?
+    @Published var query = "" { didSet { refreshPage(reset: true) } }
+    @Published var selection = "history" { didSet { refreshPage(reset: true) } }
+    @Published var kindFilter: ClipKind? { didSet { refreshPage(reset: true) } }
     @Published var selectedID: UUID?
     @Published private(set) var selectionScrollRequest = 0
     @Published var toast: String?
@@ -29,14 +29,26 @@ final class ClipboardStore: ObservableObject {
     @Published var excludedApps = UserDefaults.standard.string(forKey: "excludedApps") ?? "com.1password.1password\ncom.agilebits.onepassword7\ncom.apple.Passwords\ncom.bitwarden.desktop" {
         didSet { UserDefaults.standard.set(excludedApps, forKey: "excludedApps") }
     }
+    @Published var retention: HistoryRetention = .month {
+        didSet {
+            retentionDefaults.set(retention.rawValue, forKey: "historyRetention")
+            cleanupExpired()
+        }
+    }
+    static let pageSize = 40
+    @Published private(set) var totalCount = 0
+    @Published private(set) var pageOffset = 0
+    var hasNextPage: Bool { pageOffset + clips.count < totalCount }
+    var hasPreviousPage: Bool { pageOffset > 0 }
     let demo: Bool
+    private let retentionDefaults: UserDefaults
     private let archiveURL: URL
     private let monitoredPasteboard: NSPasteboard
     private var lastChange: Int
     private var timer: Timer?
-    private var saveWork: DispatchWorkItem?
+    private var cleanupTimer: Timer?
+    private var database: HistoryDatabase?
     private var toastTask: Task<Void, Never>?
-    private let ioQueue = DispatchQueue(label: "com.cliplet.storage", qos: .utility)
     private var canSave = true
 
     private static func loadHotKey() -> HotKeyShortcut {
@@ -45,13 +57,21 @@ final class ClipboardStore: ObservableObject {
         return shortcut
     }
 
-    init(demo: Bool = false, archiveURL: URL? = nil, monitor: Bool = true, pasteboard: NSPasteboard = .general) {
+    init(demo: Bool = false, archiveURL: URL? = nil, monitor: Bool = true, pasteboard: NSPasteboard = .general, defaults: UserDefaults = .standard) {
         self.demo = demo
+        retentionDefaults = defaults
+        retention = HistoryRetention(rawValue: defaults.string(forKey: "historyRetention") ?? "") ?? .month
         self.archiveURL = archiveURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Cliplet/history.json")
         monitoredPasteboard = pasteboard
         lastChange = pasteboard.changeCount
         if demo { loadDemo() } else { load() }
+        if !demo {
+            cleanupExpired()
+            cleanupTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.cleanupExpired() }
+            }
+        }
         if monitor && !demo {
             timer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.capture() }
@@ -61,12 +81,13 @@ final class ClipboardStore: ObservableObject {
 
     deinit {
         timer?.invalidate()
-        saveWork?.cancel()
+        cleanupTimer?.invalidate()
         toastTask?.cancel()
     }
 
     var filtered: [Clip] {
-        clips.filter { clip in
+        if !demo { return clips }
+        return clips.filter { clip in
             let boardMatches = selection == "history" || (selection == "pinned" ? clip.isPinned || clip.boardID != nil : clip.boardID?.uuidString == selection)
             return boardMatches && (kindFilter == nil || clip.kind == kindFilter) &&
                 (query.isEmpty || "\(clip.text) \(clip.title) \(clip.source)".localizedCaseInsensitiveContains(query))
@@ -85,6 +106,15 @@ final class ClipboardStore: ObservableObject {
         insert(clip)
     }
     func insert(_ clip: Clip) {
+        guard clip.byteCount <= 20 * 1024 * 1024 else { return }
+        if !demo {
+            perform {
+                try database?.upsert(clip)
+                try expireInDatabase(now: Date())
+            }
+            refreshPage(reset: true)
+            return
+        }
         var incoming = clip
         let hash = clip.fingerprint
         if let index = clips.firstIndex(where: { $0.fingerprint == hash }) {
@@ -94,14 +124,11 @@ final class ClipboardStore: ObservableObject {
             incoming.boardID = old.boardID
         }
         clips.insert(incoming, at: 0)
-        while clips.count > 300 || clips.reduce(0, { $0 + $1.byteCount }) > 64 * 1024 * 1024 {
-            guard let index = clips.lastIndex(where: { !$0.isPinned && $0.boardID == nil }) else { break }
-            clips.remove(at: index)
-        }
         save()
     }
     @discardableResult
     func copy(_ clip: Clip, plain: Bool = false, pasteboard: NSPasteboard = .general) -> Bool {
+        guard let clip = fullClip(clip) else { return false }
         if clip.kind == .file && clip.fileURLs.contains(where: { !FileManager.default.fileExists(atPath: $0.path) }) {
             notify("原文件已移动或删除，无法复制")
             return false
@@ -128,26 +155,67 @@ final class ClipboardStore: ObservableObject {
         return success
     }
     func pin(_ clip: Clip) {
+        if !demo {
+            perform {
+                guard let database else { return }
+                var updated = try database.summary(clip.id)
+                updated.isPinned.toggle()
+                try database.updateMembership(updated)
+                try expireInDatabase(now: Date())
+            }
+            refreshPage()
+            return
+        }
         guard let index = clips.firstIndex(where: { $0.id == clip.id }) else { return }
         clips[index].isPinned.toggle()
         save()
     }
     func move(_ clip: Clip, to board: UUID?) {
+        if !demo {
+            perform {
+                guard let database else { return }
+                var updated = try database.summary(clip.id)
+                updated.boardID = board
+                try database.updateMembership(updated)
+                try expireInDatabase(now: Date())
+            }
+            refreshPage()
+            return
+        }
         guard let index = clips.firstIndex(where: { $0.id == clip.id }) else { return }
         clips[index].boardID = board
         save()
     }
-    func delete(_ clip: Clip) { clips.removeAll { $0.id == clip.id }; save() }
-    func clearHistory() { clips.removeAll { !$0.isPinned && $0.boardID == nil }; save() }
+    func delete(_ clip: Clip) {
+        if !demo { perform { try database?.remove(clip.id) }; refreshPage(); return }
+        clips.removeAll { $0.id == clip.id }
+    }
+    func clearHistory() {
+        if !demo { perform { try database?.clearHistory() }; refreshPage(reset: true); return }
+        clips.removeAll { !$0.isPinned && $0.boardID == nil }
+    }
     func addBoard(_ name: String) {
         let clean = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
         guard !clean.isEmpty else { return }
         let board = Pinboard(name: clean, colorIndex: boards.count % 5)
+        if !demo, !perform({ try database?.saveBoards(boards + [board]) }) { return }
         boards.append(board)
         selection = board.id.uuidString
-        save()
     }
     func deleteBoard(_ board: Pinboard) {
+        if !demo {
+            let remaining = boards.filter { $0.id != board.id }
+            guard perform({
+                try database?.transaction {
+                    try database?.deleteBoard(board.id)
+                    try database?.saveBoards(remaining)
+                    try expireInDatabase(now: Date())
+                }
+            }) else { return }
+            boards = remaining
+            selection = "history"
+            return
+        }
         for i in clips.indices where clips[i].boardID == board.id { clips[i].boardID = nil }
         boards.removeAll { $0.id == board.id }
         selection = "history"
@@ -155,6 +223,10 @@ final class ClipboardStore: ObservableObject {
     }
     func step(_ delta: Int) {
         let list = filtered
+        if !demo, delta > 0, selectedID == list.last?.id, hasNextPage { nextPage(); return }
+        if !demo, delta < 0, selectedID == list.first?.id, hasPreviousPage {
+            previousPage(); selectedID = clips.last?.id; selectionScrollRequest &+= 1; return
+        }
         guard !list.isEmpty else { return }
         let index = list.firstIndex(where: { $0.id == selectedID }) ?? 0
         selectedID = list[max(0, min(list.count - 1, index + delta))].id
@@ -170,48 +242,72 @@ final class ClipboardStore: ObservableObject {
         }
     }
     private func load() {
-        guard FileManager.default.fileExists(atPath: archiveURL.path) else { return }
         do {
-            let archive = try JSONDecoder().decode(Archive.self, from: Data(contentsOf: archiveURL))
-            guard archive.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
-            clips = archive.clips
-            boards = archive.boards
+            let db = try HistoryDatabase(url: archiveURL.deletingPathExtension().appendingPathExtension("sqlite"))
+            try db.migrate(from: archiveURL)
+            database = db
+            boards = try db.boards()
+            refreshPage(reset: true)
         } catch {
             canSave = false
-            storageError = "历史文件读取失败，已保留原文件。本次记录暂不保存。\(error.localizedDescription)"
+            storageError = "历史读取失败，已保留原数据。本次记录暂不保存。\(error.localizedDescription)"
         }
+    }
+    @discardableResult
+    private func perform(_ action: () throws -> Void) -> Bool {
+        guard canSave else { return false }
+        do { try action(); return true }
+        catch { storageError = "历史操作失败：\(error.localizedDescription)"; return false }
+    }
+    func refreshPage(reset: Bool = false) {
+        guard !demo, let database else { return }
+        if reset { pageOffset = 0 }
+        perform {
+            var page = try database.page(query: query, selection: selection, kind: kindFilter, offset: pageOffset, limit: Self.pageSize)
+            if page.clips.isEmpty && pageOffset > 0 {
+                pageOffset = max(0, (max(1, page.count) - 1) / Self.pageSize * Self.pageSize)
+                page = try database.page(query: query, selection: selection, kind: kindFilter, offset: pageOffset, limit: Self.pageSize)
+            }
+            totalCount = page.count
+            if clips != page.clips { clips = page.clips }
+            if !clips.contains(where: { $0.id == selectedID }) { selectedID = clips.first?.id }
+        }
+    }
+    func nextPage() {
+        guard hasNextPage else { return }
+        pageOffset += Self.pageSize
+        refreshPage()
+        selectedID = clips.first?.id
+        selectionScrollRequest &+= 1
+    }
+    func previousPage() {
+        guard hasPreviousPage else { return }
+        pageOffset = max(0, pageOffset - Self.pageSize)
+        refreshPage()
+        selectedID = clips.first?.id
+        selectionScrollRequest &+= 1
+    }
+    func fullClip(_ clip: Clip) -> Clip? {
+        guard clip.isSummary == true else { return clip }
+        do {
+            guard let database else { throw HistoryDatabase.Failure(message: "历史数据库不可用") }
+            return try database.full(clip.id)
+        } catch { storageError = "无法读取内容：\(error.localizedDescription)"; return nil }
+    }
+    private func expireInDatabase(now: Date) throws {
+        if let cutoff = retention.cutoff(now: now) { try database?.cleanup(before: cutoff) }
+    }
+    func cleanupExpired(now: Date = Date()) {
+        guard !demo else { return }
+        perform { try expireInDatabase(now: now) }
+        refreshPage()
     }
     private func save() {
-        guard !demo && canSave else { return }
-        saveWork?.cancel()
-        let archive = Archive(clips: clips, boards: boards)
-        let url = archiveURL
-        let work = DispatchWorkItem { [weak self] in
-            do {
-                let fm = FileManager.default
-                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try JSONEncoder().encode(archive).write(to: url, options: .atomic)
-                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            } catch {
-                Task { @MainActor [weak self] in self?.storageError = "无法保存历史：\(error.localizedDescription)" }
-            }
-        }
-        saveWork = work
-        ioQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
+        guard !demo else { return }
+        perform { try database?.saveBoards(boards) }
     }
-    func flush() {
-        saveWork?.cancel()
-        guard !demo && canSave else { return }
-        let archive = Archive(clips: clips, boards: boards)
-        let url = archiveURL
-        ioQueue.sync {
-            do {
-                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try JSONEncoder().encode(archive).write(to: url, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            } catch { storageError = "无法保存历史：\(error.localizedDescription)" }
-        }
-    }
+    // SQLite commits each mutation before returning; there is no pending whole-archive save.
+    func flush() {}
     private func loadDemo() {
         boards = [Pinboard(name: "工作灵感", colorIndex: 0), Pinboard(name: "常用片段", colorIndex: 1)]
         clips = [

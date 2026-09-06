@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import ImageIO
 
 struct HotKeyShortcut: Codable, Equatable {
     static let command: UInt8 = 1 << 0
@@ -95,6 +96,14 @@ struct Clip: Codable, Identifiable, Equatable {
     var isPinned = false
     var boardID: UUID?
 
+    // Only database summaries carry these fields; original payloads stay on disk.
+    var isSummary: Bool? = nil
+    var previewTitle: String? = nil
+    var previewFiles: [URL]? = nil
+    var previewImage: Data? = nil
+    var previewFileCount: Int? = nil
+    var fileCount: Int { previewFileCount ?? fileURLs.count }
+
     var byteCount: Int { payload.flatMap { $0 }.reduce(0) { $0 + $1.data.count } }
     var fingerprint: String {
         var hash = SHA256()
@@ -108,18 +117,44 @@ struct Clip: Codable, Identifiable, Equatable {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
     var title: String {
+        if let previewTitle { return previewTitle }
         if kind == .image { return "复制的图片" }
         if kind == .file { return fileURLs.first?.lastPathComponent ?? "文件" }
         if kind == .link { return URL(string: text)?.host?.replacingOccurrences(of: "www.", with: "") ?? text }
         return String(text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init)?.prefix(100) ?? "文本".prefix(100))
     }
     var fileURLs: [URL] {
-        payload.flatMap { $0 }.filter { $0.type == NSPasteboard.PasteboardType.fileURL.rawValue }
+        if let previewFiles { return previewFiles }
+        return payload.flatMap { $0 }.filter { $0.type == NSPasteboard.PasteboardType.fileURL.rawValue }
             .compactMap { String(data: $0.data, encoding: .utf8) }.compactMap(URL.init(string:))
     }
     var image: NSImage? {
+        if let previewImage { return NSImage(data: previewImage) }
         guard kind == .image else { return nil }
-        return payload.flatMap { $0 }.first { [NSPasteboard.PasteboardType.png.rawValue, NSPasteboard.PasteboardType.tiff.rawValue].contains($0.type) }.flatMap { NSImage(data: $0.data) }
+        return payload.flatMap { $0 }.first { [NSPasteboard.PasteboardType.png.rawValue, NSPasteboard.PasteboardType.tiff.rawValue].contains($0.type) }.flatMap { Self.thumbnail($0.data, size: 1600).flatMap(NSImage.init(data:)) }
+    }
+    static func thumbnail(_ data: Data, size: Int = 480) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: size,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { return nil }
+        return NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.75])
+    }
+    func summary() -> Clip {
+        var result = self
+        result.previewTitle = String(title.prefix(100))
+        result.previewFiles = Array(fileURLs.prefix(3))
+        result.previewFileCount = fileURLs.count
+        if kind == .image, let data = payload.flatMap({ $0 }).first(where: {
+            [NSPasteboard.PasteboardType.png.rawValue, NSPasteboard.PasteboardType.tiff.rawValue].contains($0.type)
+        })?.data { result.previewImage = Self.thumbnail(data) }
+        result.text = String(text.prefix(1600))
+        result.payload = []
+        result.isSummary = true
+        return result
     }
     static func sample(_ text: String, source: String, bundle: String? = nil) -> Clip {
         Clip(kind: .classify(text), text: text, source: source, bundleID: bundle,

@@ -10,6 +10,7 @@ final class ClipboardStore: ObservableObject {
     @Published var kindFilter: ClipKind? { didSet { refreshPage(reset: true) } }
     @Published var selectedID: UUID?
     @Published private(set) var selectionScrollRequest = 0
+    @Published private(set) var scrollToStartRequest = 0
     @Published var toast: String?
     @Published var paused = false {
         didSet { lastChange = monitoredPasteboard.changeCount }
@@ -108,11 +109,13 @@ final class ClipboardStore: ObservableObject {
     func insert(_ clip: Clip) {
         guard clip.byteCount <= 20 * 1024 * 1024 else { return }
         if !demo {
-            perform {
-                try database?.upsert(clip)
+            guard perform({
+                guard let database else { throw HistoryDatabase.Failure(message: "历史数据库不可用") }
+                try database.upsert(clip)
                 try expireInDatabase(now: Date())
-            }
+            }) else { return }
             refreshPage(reset: true)
+            resetCardPosition()
             return
         }
         var incoming = clip
@@ -125,6 +128,12 @@ final class ClipboardStore: ObservableObject {
         }
         clips.insert(incoming, at: 0)
         save()
+        resetCardPosition()
+    }
+    private func resetCardPosition() {
+        selectedID = filtered.first?.id
+        // A repeated copy can keep the same ID, so publish an explicit scroll event.
+        scrollToStartRequest &+= 1
     }
     @discardableResult
     func copy(_ clip: Clip, plain: Bool = false, pasteboard: NSPasteboard = .general) -> Bool {

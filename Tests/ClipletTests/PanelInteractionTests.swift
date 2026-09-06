@@ -22,6 +22,31 @@ final class PanelInteractionTests: XCTestCase {
         XCTAssertEqual(frame.width, screen.width)
     }
 
+    @MainActor func testNewCopyResetsPageSelectionAndRepeatedCopyRequestsScroll() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let store = ClipboardStore(archiveURL: folder.appendingPathComponent("history.json"), monitor: false)
+        for i in 0..<(ClipboardStore.pageSize + 2) {
+            store.insert(.sample("record \(i)", source: "Test"))
+        }
+        store.nextPage()
+        XCTAssertGreaterThan(store.pageOffset, 0)
+        let before = store.scrollToStartRequest
+        let newest = Clip.sample("newest copy", source: "Test")
+        store.insert(newest)
+        XCTAssertNil(store.storageError)
+        XCTAssertEqual(store.pageOffset, 0)
+        XCTAssertEqual(store.selectedID, newest.id)
+        XCTAssertEqual(store.scrollToStartRequest, before + 1)
+
+        // Scroll can move while selection stays on the first card. Dedup must still reset it.
+        store.insert(.sample("newest copy", source: "Test"))
+        XCTAssertEqual(store.selectedID, newest.id)
+        XCTAssertEqual(store.scrollToStartRequest, before + 2)
+        store.selectedID = store.clips.last?.id
+        XCTAssertEqual(store.scrollToStartRequest, before + 2, "Hover selection must not reset scroll")
+    }
+
     @MainActor func testPointerSelectionDoesNotRequestScrollButKeyboardDoes() async {
         let store = ClipboardStore(demo: true, monitor: false)
         store.selectedID = store.clips[2].id

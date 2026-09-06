@@ -179,6 +179,9 @@ struct ClipboardView: View {
             }
             .overlay(alignment: .bottom) { CardScrollIndicator(feedback: scrollFeedback).frame(height: 12) }
             .padding(.horizontal, PanelLayout.inset - 2)
+            .onChange(of: store.scrollToStartRequest) { _, _ in
+                if let id = store.filtered.first?.id { proxy.scrollTo(id, anchor: .leading) }
+            }
             .onChange(of: store.selectionScrollRequest) { _, _ in
                 if let id = store.selectedID {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { proxy.scrollTo(id) }

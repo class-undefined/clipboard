@@ -7,7 +7,7 @@ let package = Package(
     products: [.executable(name: "Cliplet", targets: ["Cliplet"])],
     targets: [
         .systemLibrary(name: "CSQLite"),
-        .executableTarget(name: "Cliplet", dependencies: ["CSQLite"]),
+        .executableTarget(name: "Cliplet", dependencies: ["CSQLite"], resources: [.copy("Resources/Copy.aiff")]),
         .testTarget(name: "ClipletTests", dependencies: ["Cliplet"])
     ]
 )

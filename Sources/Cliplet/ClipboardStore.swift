@@ -11,6 +11,7 @@ final class ClipboardStore: ObservableObject {
     @Published var selectedID: UUID?
     @Published private(set) var selectionScrollRequest = 0
     @Published private(set) var scrollToStartRequest = 0
+    let didCopy = PassthroughSubject<Void, Never>()
     @Published var toast: String?
     @Published var paused = false {
         didSet { lastChange = monitoredPasteboard.changeCount }
@@ -105,6 +106,7 @@ final class ClipboardStore: ObservableObject {
         guard !excluded.contains(app?.bundleIdentifier ?? "") else { return }
         guard let clip = ClipboardReader.read(pb, source: app?.localizedName ?? "其他应用", bundleID: app?.bundleIdentifier) else { return }
         insert(clip)
+        didCopy.send()
     }
     func insert(_ clip: Clip) {
         guard clip.byteCount <= 20 * 1024 * 1024 else { return }
@@ -159,9 +161,26 @@ final class ClipboardStore: ObservableObject {
         items[0].setString("1", forType: .init("com.cliplet.restored"))
         pb.clearContents()
         let success = pb.writeObjects(items)
-        if pb.name == NSPasteboard.general.name { lastChange = pb.changeCount }
+        if pb.name == monitoredPasteboard.name { lastChange = pb.changeCount }
+        if success {
+            promote(clip)
+            didCopy.send()
+        }
         notify(success ? "已复制，回到应用按 ⌘V 粘贴" : "复制失败，请重试")
         return success
+    }
+    private func promote(_ clip: Clip) {
+        if demo {
+            var used = clip
+            used.createdAt = Date()
+            insert(used)
+        } else if perform({
+            guard let database else { throw HistoryDatabase.Failure(message: "历史数据库不可用") }
+            try database.markUsed(clip.id)
+        }) {
+            refreshPage(reset: true)
+            resetCardPosition()
+        }
     }
     func pin(_ clip: Clip) {
         if !demo {

@@ -304,7 +304,7 @@ struct ClipCard: View {
                 sourceIcon
                 VStack(alignment: .leading, spacing: 4) {
                     Text(clip.source).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    Text(clip.kind.label).font(.system(size: 10)).opacity(0.85)
+                    Label(clip.kind.label, systemImage: clip.kind.symbol).font(.system(size: 10)).opacity(0.85)
                 }
                 Spacer()
                 Button(action: pin) {
@@ -345,7 +345,7 @@ struct ClipCard: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(clip.kind.label)，\(clip.source)，\(clip.title)")
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .task(id: clip.id) { thumbnail = clip.image }
+        .task(id: clip) { thumbnail = clip.image }
         .task(id: clip.bundleID) {
             appIcon = clip.bundleID.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }
                 .map { NSWorkspace.shared.icon(forFile: $0.path) }
@@ -386,14 +386,24 @@ struct ClipCard: View {
             if let thumbnail { Image(nsImage: thumbnail).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.panel) }
             else { Label("图片无法预览", systemImage: "photo").padding() }
         case .file:
-            VStack(alignment: .leading, spacing: 12) {
-                if let fileIcon {
-                    Image(nsImage: fileIcon).resizable().frame(width: 52, height: 52)
-                }
-                Text(clip.title).font(.system(size: 15, weight: .medium)).lineLimit(2)
-                Text(clip.fileCount > 1 ? "以及另外 \(clip.fileCount - 1) 个文件" : clip.fileURLs.first?.deletingLastPathComponent().path ?? "")
-                    .font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(2)
-            }.padding(18)
+            if let thumbnail {
+                VStack(alignment: .leading, spacing: 8) {
+                    Image(nsImage: thumbnail).resizable().scaledToFit()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Label(clip.title, systemImage: "doc")
+                        .font(.system(size: 12, weight: .medium)).lineLimit(1)
+                        .padding(.horizontal, 12).padding(.bottom, 10)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.panel)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let fileIcon {
+                        Image(nsImage: fileIcon).resizable().frame(width: 52, height: 52)
+                    }
+                    Text(clip.title).font(.system(size: 15, weight: .medium)).lineLimit(2)
+                    Text(clip.fileCount > 1 ? "以及另外 \(clip.fileCount - 1) 个文件" : clip.fileURLs.first?.deletingLastPathComponent().path ?? "")
+                        .font(.system(size: 10)).foregroundStyle(Theme.muted).lineLimit(2)
+                }.padding(18)
+            }
         case .code:
             Text(String(clip.text.prefix(1200))).font(.system(size: 11, weight: .medium, design: .monospaced))
                 .foregroundStyle(Theme.codeInk).lineSpacing(5).padding(17)
@@ -421,10 +431,15 @@ struct ClipDetail: View {
                 Text(clip.source).foregroundStyle(.secondary)
             }
             ScrollView {
-                if let image = clip.image { Image(nsImage: image).resizable().scaledToFit() }
-                else { Text(clip.kind == .file ? clip.fileURLs.map(\.path).joined(separator: "\n") : clip.text)
-                    .font(clip.kind == .code ? .system(.body, design: .monospaced) : .body)
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                VStack(alignment: .leading, spacing: 12) {
+                    let image = clip.image
+                    if let image { Image(nsImage: image).resizable().scaledToFit() }
+                    if clip.kind == .file || image == nil {
+                        Text(clip.kind == .file ? clip.fileURLs.map(\.path).joined(separator: "\n") : clip.text)
+                            .font(clip.kind == .code ? .system(.body, design: .monospaced) : .body)
+                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
             }.frame(minHeight: 170, maxHeight: 280).padding(16).background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
             HStack {
                 Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)

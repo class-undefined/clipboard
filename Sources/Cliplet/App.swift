@@ -35,7 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var keyMonitor: Any?
     private var previousApp: NSRunningApplication?
     private var pasteTask: Task<Void, Never>?
-    private let pasteSound = NSSound(named: NSSound.Name("Tink"))
+    private var copyFeedback: CopyFeedback?
+    private var copyObserver: AnyCancellable?
     private var visibilityGeneration = 0
     private var isHiding = false
 
@@ -110,6 +111,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.target = self
         statusItem.button?.action = #selector(statusClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        if let button = statusItem.button { copyFeedback = CopyFeedback(button: button) }
+        copyObserver = store.didCopy.sink { [weak self] in self?.copyFeedback?.play() }
 
         let mainMenu = NSMenu()
         let appItem = NSMenuItem()
@@ -253,9 +256,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 up.flags = .maskCommand
                 down.postToPid(target.processIdentifier)
                 up.postToPid(target.processIdentifier)
-                self.pasteSound?.stop()
-                self.pasteSound?.volume = 0.45
-                self.pasteSound?.play()
                 return
             }
             self.store.notify("已复制，原应用未就绪或按键尚未松开，请回到原应用按 ⌘V")

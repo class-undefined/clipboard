@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import ImageIO
+import UniformTypeIdentifiers
 
 struct HotKeyShortcut: Codable, Equatable {
     static let command: UInt8 = 1 << 0
@@ -130,12 +131,25 @@ struct Clip: Codable, Identifiable, Equatable {
     }
     var image: NSImage? {
         if let previewImage { return NSImage(data: previewImage) }
+        if kind == .file {
+            return fileURLs.first.flatMap { Self.thumbnail(fileURL: $0, size: 480) }.flatMap(NSImage.init(data:))
+        }
         guard kind == .image else { return nil }
         return payload.flatMap { $0 }.first { [NSPasteboard.PasteboardType.png.rawValue, NSPasteboard.PasteboardType.tiff.rawValue].contains($0.type) }.flatMap { Self.thumbnail($0.data, size: 1600).flatMap(NSImage.init(data:)) }
     }
     static func thumbnail(_ data: Data, size: Int = 480) -> Data? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        return thumbnail(source: source, size: size)
+    }
+    static func thumbnail(fileURL: URL, size: Int = 480) -> Data? {
+        guard fileURL.isFileURL,
+              let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .contentTypeKey]),
+              values.isRegularFile == true, values.contentType?.conforms(to: .image) == true,
+              let source = CGImageSourceCreateWithURL(fileURL as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        return thumbnail(source: source, size: size)
+    }
+    private static func thumbnail(source: CGImageSource, size: Int) -> Data? {
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: size,
                 kCGImageSourceCreateThumbnailWithTransform: true,
@@ -151,6 +165,7 @@ struct Clip: Codable, Identifiable, Equatable {
         if kind == .image, let data = payload.flatMap({ $0 }).first(where: {
             [NSPasteboard.PasteboardType.png.rawValue, NSPasteboard.PasteboardType.tiff.rawValue].contains($0.type)
         })?.data { result.previewImage = Self.thumbnail(data) }
+        if kind == .file, let url = fileURLs.first { result.previewImage = Self.thumbnail(fileURL: url) }
         result.text = String(text.prefix(1600))
         result.payload = []
         result.isSummary = true

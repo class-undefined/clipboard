@@ -7,6 +7,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 BIN_DIR="$(swift build -c release --show-bin-path)"
 cp "$BIN_DIR/Cliplet" "$APP/Contents/MacOS/Cliplet"
 cp scripts/Info.plist "$APP/Contents/Info.plist"
+cp Sources/Cliplet/Resources/Copy.aiff "$APP/Contents/Resources/Copy.aiff"
 swift scripts/make-icon.swift "$APP/Contents/Resources"
 SIGNING_DIR="${CLIPLET_SIGNING_DIR:-$HOME/Library/Application Support/Cliplet/Signing}"
 if [[ -n "${CLIPLET_SIGNING_IDENTITY:-}" ]]; then

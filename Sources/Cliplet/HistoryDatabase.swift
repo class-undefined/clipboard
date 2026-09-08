@@ -112,9 +112,18 @@ final class HistoryDatabase {
         var clip = try JSONDecoder().decode(Clip.self, from: data)
         // Membership changes update the small summary without rewriting large payloads.
         let summary = try summary(id)
+        clip.createdAt = summary.createdAt
         clip.isPinned = summary.isPinned
         clip.boardID = summary.boardID
         return clip
+    }
+    func markUsed(_ id: UUID, at date: Date = Date()) throws {
+        var clip = try summary(id)
+        clip.createdAt = date
+        // Recency changes only rewrite metadata, preserving the original representations.
+        try execute("UPDATE clips SET created = ?, summary = ? WHERE id = ?", [
+            date.timeIntervalSince1970, try JSONEncoder().encode(clip), id.uuidString
+        ])
     }
     func updateMembership(_ clip: Clip) throws {
         try execute("UPDATE clips SET pinned = ?, board = ?, summary = ? WHERE id = ?", [

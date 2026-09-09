@@ -14,24 +14,19 @@ macOS 26+ 的导航和操作控件采用原生 Liquid Glass，macOS 14–15 回�
 
 运行要求 macOS 14+；构建需要 Xcode 26+（包含 macOS 26 SDK），Package 使用 Swift tools 5.9。
 
-```sh
-./scripts/build-app.sh
-open dist/Cliplet.app
-```
-
 生成可分发的 DMG 安装镜像：
 
 ```sh
 ./scripts/build-dmg.sh
 ```
 
-默认输出 `dist/Cliplet-<版本>-<架构>.dmg`，镜像内包含 `Cliplet.app` 和 Applications 快捷方式。也可以指定输出路径：
+默认只输出 `dist/Cliplet-<版本>-<架构>.dmg`，镜像内包含 `Cliplet.app` 和 Applications 快捷方式。App 在临时目录中构建，结束时自动清理；DMG 校验成功后也会移除旧的 `dist/Cliplet.app`。也可以指定输出路径：
 
 ```sh
 ./scripts/build-dmg.sh dist/Cliplet.dmg
 ```
 
-也可以直接打开已构建的 `dist/Cliplet.app`。日常使用建议将它移动到 `/Applications`，再在设置中开启登录启动。应用默认不显示 Dock 图标，点击菜单栏的叠方块图标打开；右键图标可暂停记录或退出。
+打开生成的 DMG，将 `Cliplet.app` 拖入 Applications 后运行，再在设置中开启登录启动。应用默认不显示 Dock 图标，点击菜单栏的叠方块图标打开；右键图标可暂停记录或退出。
 
 开发运行：
 
@@ -42,7 +37,7 @@ swift run Cliplet
 独立演示模式（仅内存示例，不监听或保存剪切板，请先退出正常实例）：
 
 ```sh
-open dist/Cliplet.app --args --demo
+open /Applications/Cliplet.app --args --demo
 ```
 
 ## 已实现
@@ -51,6 +46,7 @@ open dist/Cliplet.app --args --demo
 - 保留标准 RTF / HTML 富文本；多文件复制保留完整列表。
 - 按内容去重，更新复制时间与来源，同时保留收藏和分组。
 - 捕获新复制或成功取用卡片时播放 Paste 的 Copy.aiff 音效（从本机 Paste 应用提取并随包附带），菜单栏图标弹跳；连续复制相同内容也会触发，减少动态效果时改为淡入淡出。
+- 提示音按当前输出设备的分贝衰减自动补偿，目标为相对满幅输出 −30 dB，尽量保持固定强度；保留系统静音。极低音量受播放增益上限限制，不支持读取音量的设备回退到 0.45 增益；不同扬声器的实际响度可能不同。
 - 取用卡片后自动移到第一位并保存最新使用时间；系统剪贴板保留本次内容，之后按 ⌘V 可继续粘贴。
 - 图片内容与图片文件均显示缩略图，以「图片 / 文件」图标和标签区分；图片文件显示文件名，回写保留文件 URL 和多文件列表。
 - 搜索内容、文件名、链接域名、来源应用；按内容类型筛选。
@@ -100,7 +96,7 @@ swift test
 生成应用自身的界面快照：
 
 ```sh
-open dist/Cliplet.app --args --demo --snapshot "$PWD/docs/preview.png"
+open /Applications/Cliplet.app --args --demo --snapshot "$PWD/docs/preview.png"
 ```
 
 演示模式还支持 `--demo-dark` 检查深色外观、`--demo-compact` 检查 800 × 392 pt 紧凑布局、`--demo-reduced-effects` 检查应用的低透明度 / 无动画降级。测试前退出其他实例；这些选项不修改系统设置。UI 调整依据与检查结果见 [UI 审理记录](docs/UI-REVIEW.md)。
@@ -114,8 +110,8 @@ open dist/Cliplet.app --args --demo --snapshot "$PWD/docs/preview.png"
 - `CardRenderWindow.swift`：按可见区域计算渲染窗口，显式移除窗口外卡片。
 - `ClipboardView.swift`：悬浮面板、卡片、预览和设置。
 - `App.swift`：菜单栏、窗口、全局快捷键、直接粘贴。
-- `scripts/build-app.sh`：Release 构建、应用图标、`.app` 打包。
-- `scripts/build-dmg.sh`：构建应用并生成、校验压缩 DMG 安装镜像。
+- `scripts/build-app.sh`：兼容旧命令，转发到 DMG 打包脚本，同样只输出 DMG。
+- `scripts/build-dmg.sh`：在临时目录构建和签名应用，生成、校验压缩 DMG 安装镜像并清理中间产物。
 
 
 ### 设置与关于

@@ -32,7 +32,7 @@ final class CopyFeedback {
 
     func play() {
         sound?.stop()
-        sound?.volume = 0.45
+        sound?.volume = CopySoundLevel.currentVolume()
         sound?.play()
         symbol?.removeAllSymbolEffects()
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {

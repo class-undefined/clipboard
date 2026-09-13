@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cliplet</title>
+    <style>
+      #startup-loader{position:fixed;inset:0;z-index:9999;display:grid;place-items:center;background:#faf9f7;color:#6f6662;font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;transition:opacity .2s ease}
+      #startup-loader.hidden{opacity:0;pointer-events:none}
+      .startup-loader-inner{display:flex;flex-direction:column;align-items:center;gap:14px}
+      .startup-mark{width:46px;height:46px;display:grid;place-items:center;border-radius:14px;background:#2c2930;color:#fff;font-size:22px;font-weight:700;box-shadow:0 8px 22px #2c293022}
+      .startup-spinner{width:18px;height:18px;border:2px solid #ded6d0;border-top-color:#8f7769;border-radius:50%;animation:cliplet-spin .75s linear infinite}
+      @keyframes cliplet-spin{to{transform:rotate(360deg)}}
+    </style>
+  </head>
+  <body>
+    <div id="root"><div id="startup-loader" role="status" aria-label="Loading"><div class="startup-loader-inner"><div class="startup-mark">C</div><div class="startup-spinner"></div></div></div></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

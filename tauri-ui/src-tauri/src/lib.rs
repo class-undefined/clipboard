@@ -972,6 +972,19 @@ fn hide_panel(window: tauri::WebviewWindow) -> Result<(), String> {
 fn show_panel(app: tauri::AppHandle) {
     show_panel_window(&app, true);
 }
+
+/// Height the panel's layout is designed for, in logical (96 dpi) pixels.
+///
+/// The webview lays the shell out in logical pixels, so this is a number that still has to travel
+/// through the display's scale factor before it can be a window height. Handing the window a bare
+/// constant instead reads it as physical pixels, which settles the panel at a different layout
+/// height on every display: the 560 it used to be was 560 logical pixels on a 100% monitor, leaving
+/// the shell floating in ~190px of empty space under its cards, and only 280 on a 200% one, where
+/// the cards no longer fit at all. Mirrors the logical `main` window height in tauri.conf.json,
+/// which covers the size the panel carries before `position_panel` ever runs.
+#[cfg(windows)]
+const PANEL_HEIGHT: f64 = 408.0;
+
 #[cfg(windows)]
 fn position_panel(w: &tauri::WebviewWindow) {
     use windows::Win32::Foundation::{HWND, POINT};
@@ -1002,20 +1015,53 @@ fn position_panel(w: &tauri::WebviewWindow) {
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
             let width = (info.rcMonitor.right - info.rcMonitor.left).max(1) as u32;
             let work_height = (info.rcWork.bottom - info.rcWork.top).max(1);
-            let height = 560.min(work_height as u32);
+            // The panel is clamped to the work area rather than to a monitor, so a taskbar strip
+            // cannot hide its bottom edge. Both figures here are physical, monitor coordinates.
+            let height = (PANEL_HEIGHT * monitor_scale(monitor, w))
+                .round()
+                .clamp(1.0, work_height as f64) as u32;
+            let (x, y) = (info.rcMonitor.left, info.rcWork.bottom - height as i32);
+            // Move before sizing: anchoring the panel to the bottom of the work area means its
+            // position needs the final height, while the size has to survive the dpi change Windows
+            // sends when a window lands on a monitor that scales differently — that change carries
+            // a suggested rect, a scaled copy of the old one, and a size set before it can lose to
+            // it.
+            let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }));
+            let _ = w.set_size(tauri::Size::Physical(tauri::PhysicalSize { width, height }));
             // Tauri sizes the CLIENT area (tauri-runtime-wry calls winit's set_inner_size) but
             // positions the OUTER rect. An undecorated-but-resizable window still carries a
             // resize frame, so positioning the outer rect flush to the monitor leaves the client
             // area inset by the frame: a few pixels of screen stay uncovered and the frame there
-            // reads as a thin light line. Push the outer rect out by the frame offset instead.
+            // reads as a thin light line. Push the outer rect out by the frame offset instead —
+            // measured now, while the window already sits on the monitor it is sized for.
             let (frame_left, frame_bottom) = frame_offsets(w).unwrap_or((0, 0));
-            let _ = w.set_size(tauri::Size::Physical(tauri::PhysicalSize { width, height }));
             let _ = w.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
-                x: info.rcMonitor.left - frame_left,
-                y: info.rcWork.bottom - height as i32 - frame_bottom,
+                x: x - frame_left,
+                y: y - frame_bottom,
             }));
         }
     }
+}
+
+/// Scale factor the given monitor draws at, `1.0` at 96 dpi — what turns [`PANEL_HEIGHT`] into the
+/// pixels to ask that monitor for.
+///
+/// `GetDpiForMonitor` is deprecated in favour of `GetDpiForWindow`, which is exactly what cannot be
+/// used here: the window still sits on whichever monitor last showed it, and that is the one scale
+/// factor that must not decide the size of a panel about to be moved elsewhere.
+#[cfg(windows)]
+fn monitor_scale(
+    monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    w: &tauri::WebviewWindow,
+) -> f64 {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+    let effective = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    if effective.is_ok() && dpi_x > 0 {
+        return f64::from(dpi_x) / 96.0;
+    }
+    // A monitor that will not report its dpi leaves the window's own scale factor as the last word.
+    w.scale_factor().unwrap_or(1.0)
 }
 
 /// Distance from the outer window rect to the client area, as `(left, bottom)`.

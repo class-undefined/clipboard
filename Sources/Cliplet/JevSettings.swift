@@ -19,13 +19,6 @@ enum JevProvider: String, CaseIterable, Identifiable {
     }
 }
 
-/// 触发来源。手动触发不受最小间隔限制，其余会去重与节流。
-enum JevTrigger: Equatable {
-    case manual
-    case focus
-    case panelOpen
-}
-
 extension HotKeyShortcut {
     /// 默认的 Jev 手动触发键：⌃⌘J。与面板的 ⇧⌘V 分开注册。
     static let jevDefault = HotKeyShortcut(keyCode: 38, modifiers: control | command, key: "J")

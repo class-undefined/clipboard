@@ -260,7 +260,7 @@ plutil -lint dist/Cliplet.app/Contents/Info.plist
 open dist/Cliplet.app
 ```
 
-应用打包脚本构建当前主机架构的 Release 可执行文件，写入 Info.plist、生成图标并进行 ad-hoc 签名。DMG 脚本随后使用临时目录组织 `Cliplet.app` 和 Applications 快捷方式，以 UDZO 格式压缩镜像，并运行 `hdiutil verify` 校验。产物适合本机运行；正式对外分发仍需 Developer ID 签名、公证与分发验证。
+应用打包脚本构建当前主机架构的 Release 可执行文件，写入 Info.plist、生成图标，并复用 `~/Library/Application Support/Cliplet/Signing/identity.txt` 里保存的自签名身份签名（未配置时退回 ad-hoc）。DMG 脚本随后使用临时目录组织 `Cliplet.app` 和 Applications 快捷方式，以 UDZO 格式压缩镜像，并运行 `hdiutil verify` 校验。产物适合本机运行；正式对外分发仍需 Developer ID 签名、公证与分发验证。
 
 Git 纳入源码、包声明、脚本、测试、README、本计划、验证记录和仅含示例内容的预览图。`.build/`、`.swiftpm/`、`dist/`、DerivedData、用户 IDE 状态、日志、签名凭证及本地调试数据由 `.gitignore` 排除。当前为本地仓库基线，不包含远程发布流程。
 
@@ -334,14 +334,16 @@ AccessibilityPermission 统一检查 AXIsProcessTrusted 与 CGPreflightPostEvent
 
 ## 2026-09-20 Jev 智能推荐接入
 
-在原有剪切板历史之上接入 TypeSafe System One（`jev-latest` → `jev-1.13.0`），依据当前前台应用上下文推断用户最可能想粘贴的条目，并在菜单栏图标下与面板首槽同时给出推荐。
+在原有剪切板历史之上接入 TypeSafe System One（`jev-latest` → `jev-1.13.0`），依据当前前台应用上下文推断用户最可能想粘贴的条目，并在指针旁弹出独立浮窗给出首选与备选。
 
 ### 决策与理由
 
 | 决策 | 方案 | 原因与代价 |
 | --- | --- | --- |
-| 展示位置 | 图标下浮窗 + 面板首槽推荐卡 | 两处共用一次推断结果，避免重复请求；面板首槽占用 ⌘1，其余快捷键顺延 |
-| 触发时机 | 手动快捷键 + 切换应用到输入状态 | 覆盖「主动找」与「被动提示」两条路径；自动触发受 8 秒最小间隔限制 |
+| 展示位置 | 指针旁的独立浮窗 | 推荐是「此刻要粘到那个应用」，位置贴着用户当下的注意力；放主面板会占掉卡片流并打乱 ⌘1–9，放图标下 popover 又离指针太远 |
+| 浮窗内容 | 首选大卡片 + 其他候选可挑 | 模型置信度不高时给用户改选余地；备选没做过敏感度判定，一律按 `personal` 掩码兜底 |
+| 触发时机 | 全部手动：快捷键 / 右键菜单 / 浮窗重问 | 用户明确要求不做自动触发——切到输入框就弹窗打扰太大；每次手动触发必然落到一个可显示的终态 |
+| 收起时机 | 选择、esc、点击外部 | 不做定时消失：推荐是用户主动要来的，不该在他看之前自己跑掉 |
 | 上下文深度 | 应用名 + Bundle ID + 窗口标题 + 焦点输入框文本 | 推断质量最高；焦点文本需要辅助功能权限，未授权时自动降级到前三项 |
 | 凭据存储 | AES-GCM 可逆加密写入 `~/.config/Cliplet/credentials.json` | 用户明确要求可逆存储以便回填设置界面；目录 0700、文件 0600 |
 | 图像内容 | 只发送元数据，不发送像素 | System One 仅接受文本输入；图像候选显式声明内容不可读，掩码在本地完成 |
@@ -353,11 +355,13 @@ AccessibilityPermission 统一检查 AXIsProcessTrusted 与 CGPreflightPostEvent
 - `JevDecision.swift` 实现置信度门控：`pick` 低于阈值、答案落在候选集之外、或模型显式返回 `uncertain` 时都不生成推荐，宁可没有推荐也不给错误推荐。
 - `JevMasking.swift` 按 `public` / `personal` / `credential` / `financial` 四级做部分掩码：文本保留首尾、链接保留主机隐藏路径与查询、文件名保留扩展名、图像分别用高斯模糊与像素化处理。敏感度答案缺失或取值未知时一律按需要掩码处理。
 - `JevCredentialStore.swift` 用 HKDF-SHA256 从硬件 UUID 与用户名派生密钥，密文绑定本机；文件被篡改或换机后解密失败会如实报告，而不是当成「未配置」静默返回空。
-- `SuggestionPopover.swift` 承载浮窗与推荐卡，掩码预览与实际粘贴内容分离，推荐卡展示的始终是掩码结果。
+- `SuggestionPanel.swift` 承载指针旁的浮窗：首选卡片、候选列表、掩码预览。掩码只作用于预览，实际粘贴的始终是原文；备选没做过敏感度判定，按 `JevGating.fallbackLevel` 兜底。
+- `StatusIcon.swift` 是菜单栏图标的唯一持有者。加载态用 `RotateSymbolEffect` 持续旋转（需 macOS 15，最低系统 14 时降级为只换图标），「减少动态效果」打开时同样不转。
+- 触发链路统一走 `JevOutcome` 三态（`running` / `suggested` / `declined(原因)`）。`@Published` 的 publisher 在赋值前发值，订阅方读到的会是旧值，浮窗与图标改订阅 `didChangeJevState` 这个在赋值后发出的信号。
 
 ### 可复现的界面检查
 
-真实推荐需要联网与有效凭据，设计评审时无法复现。新增 `--demo --demo-suggestion` 参数在本地塞入一条假推荐（置信度 0.87、`personal` 敏感度、目标应用 Xcode），该入口不写 `lastJevFingerprint`，也不被任何真实请求路径读取。
+真实推荐需要联网与有效凭据，设计评审时无法复现。`--demo --demo-suggestion` 在本地塞入一条假推荐（一条首选加三条备选、`personal` 敏感度），配合 `--snapshot` 抓的是浮窗内容而不是主面板。该入口不写 `lastJevFingerprint`，也不被任何真实请求路径读取。
 
 ### 安全边界
 
@@ -365,20 +369,20 @@ AccessibilityPermission 统一检查 AXIsProcessTrusted 与 CGPreflightPostEvent
 
 ### 当前进展与剩余任务（2026-09-20）
 
-分支 `jev-suggestion` 已推送至 `origin`，领先 `master` 两个提交，尚未合并或开 PR。自动化与打包链路全部通过：`swift test` 94 项 0 失败，`scripts/build-dmg.sh` 端到端成功且 DMG 校验和 VALID。
+分支 `jev-suggestion` 尚未合并或开 PR。自动化与打包链路全部通过：`swift test` 115 项 0 失败，`scripts/build-dmg.sh` 端到端成功且 DMG 校验和 VALID。
 
 以下为尚未完成的部分，按「需要真实环境」与「工程收尾」分开，前者无法用单元测试替代。
 
 **A. 真实环境验证缺口**
 
 1. 真实 Jev 请求端到端：尚未用有效凭据连通 TypeSafe 服务。推断质量与 `429` / `529` 限流的实际表现均未实测，当前只有契约层单测。
-2. 焦点输入框文本采集：`AppContextReader` 与 `FocusWatcher` 代码路径完整，但本机 `AXIsProcessTrusted` 为 false，授权后的实际取值未验证。
-3. 「切换到输入框时自动推荐」的真实触发：`AXObserver` 已挂 `kAXFocusedUIElementChangedNotification` 与 `kAXFocusedWindowChangedNotification`，但去重与 8 秒节流在真实应用切换下的表现未实测。
-4. 推荐浮窗在多显示器与全屏应用下的锚点定位未测。
+2. 焦点输入框文本采集：`AppContextReader` 代码路径完整，但本机 `AXIsProcessTrusted` 为 false，授权后的实际取值未验证。
+3. 推荐浮窗的实机手感：↑↓ 切换、↵ 粘贴、esc 与点击外部收起、多显示器与全屏应用下的锚点定位，均只有单测覆盖的落点计算，没有真实指针下的实测。
+4. 菜单栏加载态的转动观感，以及「减少动态效果」打开时的降级表现。
 
 **B. 分发**
 
-5. Developer ID 签名与公证：仍为 ad-hoc，跨设备分发未验证。属既有问题，非本次接入引入。
+5. Developer ID 签名与公证：仍为本机自签名 `class-undefined`，跨设备分发未验证。属既有问题，非本次接入引入。
 
 **C. 已知技术债**
 

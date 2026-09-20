@@ -305,6 +305,73 @@ final class JevGatingTests: XCTestCase {
             candidates: [candidate("c1", clip)], context: context(), threshold: 0.6, now: now)
         XCTAssertEqual(try XCTUnwrap(decision.suggestion).sensitivity, .credential)
     }
+
+    // MARK: - 其他候选
+
+    private func multiCandidateDecision() -> JevDecision {
+        let clips = (1...4).map { Clip.sample("条目 \($0)", source: "App\($0)") }
+        return JevGating.evaluate(
+            response: response([
+                "pick": .choice(choice: "c1",
+                                probabilities: ["c1": 0.55, "c2": 0.2, "c3": 0.15, "c4": 0.05, "uncertain": 0.05],
+                                confidence: 0.8),
+                "sensitivity_c1": .choice(choice: "public", probabilities: [:], confidence: 0.9)
+            ]),
+            candidates: (1...4).map { candidate("c\($0)", clips[$0 - 1]) },
+            context: context(), threshold: 0.6, now: now)
+    }
+
+    /// 模型本来就返回整条概率分布，之前被丢掉了——浮窗要靠它列出「其他候选」。
+    func testAlternativesAreEverythingButThePickSortedByProbability() throws {
+        let suggestion = try XCTUnwrap(multiCandidateDecision().suggestion)
+        XCTAssertEqual(suggestion.alternatives.map(\.title), ["条目 2", "条目 3", "条目 4"])
+        XCTAssertEqual(suggestion.alternatives.map(\.probability), [0.2, 0.15, 0.05])
+        XCTAssertEqual(suggestion.alternatives.first?.kind, .text)
+        XCTAssertEqual(suggestion.alternatives.first?.source, "App2")
+    }
+
+    func testAlternativesNeverIncludeTheUncertainOptionOrThePickItself() throws {
+        let suggestion = try XCTUnwrap(multiCandidateDecision().suggestion)
+        XCTAssertFalse(suggestion.alternatives.contains { $0.clipID == suggestion.clipID })
+        // uncertain 不是候选，不会出现在列表里。
+        XCTAssertEqual(suggestion.alternatives.count, 3)
+    }
+
+    func testCandidatesWithoutAProbabilityAreSkipped() throws {
+        let clips = (1...3).map { Clip.sample("条目 \($0)", source: "App\($0)") }
+        let decision = JevGating.evaluate(
+            response: response([
+                // c3 没给出概率，不该以 0 混进候选列表。
+                "pick": .choice(choice: "c1", probabilities: ["c1": 0.7, "c2": 0.3], confidence: 0.8),
+                "sensitivity_c1": .choice(choice: "public", probabilities: [:], confidence: 0.9)
+            ]),
+            candidates: (1...3).map { candidate("c\($0)", clips[$0 - 1]) },
+            context: context(), threshold: 0.6, now: now)
+        let suggestion = try XCTUnwrap(decision.suggestion)
+        XCTAssertEqual(suggestion.alternatives.map(\.title), ["条目 2"])
+    }
+
+    func testSingleCandidateSuggestionHasNoAlternatives() throws {
+        let decision = evaluate([
+            "pick": .choice(choice: "c1", probabilities: ["c1": 1, "uncertain": 0], confidence: 0.9),
+            "sensitivity_c1": .choice(choice: "public", probabilities: [:], confidence: 0.9)
+        ])
+        XCTAssertEqual(try XCTUnwrap(decision.suggestion).alternatives, [])
+    }
+
+    /// 门控挡下来的分支没有推荐，浮窗只能给原因。
+    func testEveryRejectedOutcomeCarriesAReason() {
+        let rejected: [(String, JevDecision.Outcome)] = [
+            ("uncertain", evaluate(["pick": .choice(choice: "uncertain", probabilities: [:], confidence: 0.9)]).outcome),
+            ("lowConfidence", evaluate(["pick": .choice(choice: "c1", probabilities: ["c1": 0.4], confidence: 0.4)]).outcome),
+            ("missingAnswer", evaluate([:]).outcome)
+        ]
+        for (label, outcome) in rejected {
+            let decision = JevDecision(outcome: outcome, model: "m", usage: nil)
+            XCTAssertNil(decision.suggestion, label)
+            XCTAssertFalse(decision.summary.isEmpty, label)
+        }
+    }
 }
 
 final class JevMaskingTests: XCTestCase {
@@ -501,7 +568,7 @@ final class GlassCompatTests: XCTestCase {
 }
 
 @MainActor
-final class JevSlotTests: XCTestCase {
+final class JevStoreTests: XCTestCase {
     private func store() -> ClipboardStore {
         let name = "ClipletTests.\(UUID())"
         let defaults = UserDefaults(suiteName: name)!
@@ -517,78 +584,66 @@ final class JevSlotTests: XCTestCase {
         store.saveJevAPIKey("")
         return store
     }
-    private func suggestion(_ clip: Clip) -> JevSuggestion {
+    private func suggestion(_ clip: Clip, alternatives: [JevAlternative] = []) -> JevSuggestion {
         JevSuggestion(clipID: clip.id, title: clip.title, kind: clip.kind, source: clip.source,
                       confidence: 0.9, probabilities: [:], sensitivity: .personal,
-                      sensitivityConfidence: 0.9, targetApp: "Mail", createdAt: Date())
+                      sensitivityConfidence: 0.9, targetApp: "Mail", createdAt: Date(),
+                      alternatives: alternatives)
+    }
+    /// 让请求走完候选构造那一段，又不会真的发出去。
+    private func stubRequest(_ store: ClipboardStore) {
+        store.jevProvider = .custom
+        store.jevBaseURL = "http://127.0.0.1:1"
+        store.saveJevAPIKey("sk-test")
     }
 
-    func testWithoutASuggestionEverythingBehavesAsBefore() {
+    func testShortcutNumbersStartAtOneWithoutASuggestionSlot() {
         let store = store()
         let clips = (1...3).map { Clip.sample("条目 \($0)", source: "Test") }
         clips.forEach { store.insert($0) }
-        XCTAssertFalse(store.hasSuggestionSlot)
-        XCTAssertEqual(store.cardStripClips.count, 3)
         XCTAssertEqual(store.shortcutNumber(forStripIndex: 0), 1)
+        XCTAssertEqual(store.shortcutNumber(forStripIndex: 1), 2)
+        XCTAssertEqual(store.shortcutNumber(forStripIndex: 8), 9)
+        XCTAssertNil(store.shortcutNumber(forStripIndex: 9))
         XCTAssertEqual(store.numberedClip(1)?.id, store.filtered[0].id)
+        XCTAssertEqual(store.numberedClip(3)?.id, store.filtered[2].id)
         XCTAssertNil(store.numberedClip(0))
         XCTAssertNil(store.numberedClip(4))
     }
 
-    func testSuggestionTakesTheFirstSlotAndShiftsShortcutNumbers() {
+    /// 推荐不再占主面板的槽位：卡片带就是历史本身，⌘1–9 也不受影响。
+    func testASuggestionNeverEntersTheMainCardStrip() {
         let store = store()
         let clips = (1...3).map { Clip.sample("条目 \($0)", source: "Test") }
         clips.forEach { store.insert($0) }
         let target = store.filtered[1]
         store.suggestion = suggestion(target)
-        store.suggestionClip = target
+        store.suggestionClips = [target.id: target]
 
-        XCTAssertTrue(store.hasSuggestionSlot)
-        // 推荐条目已经在最前面的槽位里，不能再作为普通卡片出现一次。
-        XCTAssertFalse(store.cardStripClips.contains { $0.id == target.id })
-        XCTAssertEqual(store.cardStripClips.count, 2)
-        // 推荐占了 ⌘1，普通卡片从 ⌘2 开始。
-        XCTAssertEqual(store.shortcutNumber(forStripIndex: 0), 2)
-        XCTAssertEqual(store.shortcutNumber(forStripIndex: 1), 3)
-        XCTAssertNil(store.shortcutNumber(forStripIndex: 8))
-        XCTAssertEqual(store.numberedClip(1)?.id, target.id)
-        XCTAssertEqual(store.numberedClip(2)?.id, store.cardStripClips[0].id)
+        XCTAssertEqual(store.filtered.count, 3)
+        XCTAssertEqual(store.shortcutNumber(forStripIndex: 0), 1)
+        XCTAssertEqual(store.numberedClip(1)?.id, store.filtered[0].id)
+        XCTAssertEqual(store.selected?.id, store.filtered[0].id)
     }
 
-    func testActiveClipFollowsTheFocusedSlot() {
-        let store = store()
-        let clips = (1...2).map { Clip.sample("条目 \($0)", source: "Test") }
-        clips.forEach { store.insert($0) }
-        let target = store.filtered[1]
-        store.suggestion = suggestion(target)
-        store.suggestionClip = target
-        store.selectedID = store.filtered[0].id
-
-        store.suggestionFocused = false
-        XCTAssertEqual(store.activeClip?.id, store.filtered[0].id)
-        XCTAssertEqual(store.highlightedClipID, store.filtered[0].id)
-        store.suggestionFocused = true
-        XCTAssertEqual(store.activeClip?.id, target.id)
-        XCTAssertEqual(store.highlightedClipID, ClipboardStore.suggestionSlotID)
-        XCTAssertEqual(store.focusedSlotID, ClipboardStore.suggestionSlotID)
-    }
-
-    func testDismissAndClearRemoveTheSlot() {
+    func testClearSuggestionDropsTheClipCopiesToo() {
         let store = store()
         let clip = Clip.sample("条目", source: "Test")
         store.insert(clip)
         store.suggestion = suggestion(clip)
-        store.suggestionClip = clip
+        store.suggestionClips = [clip.id: clip]
+        XCTAssertEqual(store.suggestionClip?.id, clip.id)
+
         store.dismissSuggestion()
-        XCTAssertFalse(store.hasSuggestionSlot)
         XCTAssertNil(store.suggestion)
         XCTAssertNil(store.suggestionClip)
-        XCTAssertFalse(store.suggestionFocused)
+        XCTAssertTrue(store.suggestionClips.isEmpty)
 
         store.suggestion = suggestion(clip)
-        store.suggestionClip = clip
+        store.suggestionClips = [clip.id: clip]
         store.clearSuggestion()
-        XCTAssertFalse(store.hasSuggestionSlot)
+        XCTAssertNil(store.suggestion)
+        XCTAssertTrue(store.suggestionClips.isEmpty)
     }
 
     func testDisablingJevDropsAnyPendingSuggestion() {
@@ -596,10 +651,142 @@ final class JevSlotTests: XCTestCase {
         let clip = Clip.sample("条目", source: "Test")
         store.insert(clip)
         store.suggestion = suggestion(clip)
-        store.suggestionClip = clip
+        store.suggestionClips = [clip.id: clip]
         store.jevEnabled = true
         store.jevEnabled = false
-        XCTAssertFalse(store.hasSuggestionSlot)
+        XCTAssertNil(store.suggestion)
+        XCTAssertNil(store.jevOutcome)
+    }
+
+    // MARK: - 可选列表
+
+    func testChoicesPutTheTopPickFirstAndMaskAlternativesConservatively() {
+        let store = store()
+        (1...3).map { Clip.sample("条目 \($0)", source: "Test") }.forEach { store.insert($0) }
+        // insert 会插到最前面，所以顺序以 filtered 为准。
+        let list = store.filtered
+        let alternatives = [
+            JevAlternative(clipID: list[1].id, title: list[1].title, kind: .text,
+                           source: "Test", probability: 0.2),
+            JevAlternative(clipID: list[2].id, title: list[2].title, kind: .text,
+                           source: "Test", probability: 0.1)
+        ]
+        store.suggestion = suggestion(list[0], alternatives: alternatives)
+        store.suggestionClips = Dictionary(uniqueKeysWithValues: list.map { ($0.id, $0) })
+
+        let choices = store.jevChoices
+        XCTAssertEqual(choices.map(\.clip.id), list.map(\.id))
+        XCTAssertEqual(choices.map(\.isTop), [true, false, false])
+        XCTAssertEqual(choices.map(\.probability), [0.9, 0.2, 0.1])
+        // 首选用门控给出的等级，备选没做过敏感度判定，一律按兜底等级掩码。
+        XCTAssertEqual(choices[0].level, .personal)
+        XCTAssertEqual(choices[1].level, JevGating.fallbackLevel)
+        XCTAssertTrue(choices[1].level.needsMasking)
+    }
+
+    func testChoicesSkipAlternativesWithoutALocalCopy() {
+        let store = store()
+        let clip = Clip.sample("条目", source: "Test")
+        store.insert(clip)
+        store.suggestion = suggestion(clip, alternatives: [
+            JevAlternative(clipID: UUID(), title: "已经不在历史里", kind: .text,
+                           source: "Test", probability: 0.3)
+        ])
+        store.suggestionClips = [clip.id: clip]
+        XCTAssertEqual(store.jevChoices.map(\.clip.id), [clip.id])
+    }
+
+    // MARK: - 终态
+
+    /// 需求的核心：手动触发后 `jevOutcome` 一定有值，界面上一定说得出话。
+    func testEveryManualTriggerEndsInAReportedOutcome() {
+        let cases: [(String, (ClipboardStore) -> Void)] = [
+            ("未启用", { _ in }),
+            ("已暂停", { store in store.jevEnabled = true; store.paused = true }),
+            ("没有密钥", { store in store.jevEnabled = true }),
+            ("历史为空", { store in store.jevEnabled = true; store.saveJevAPIKey("sk-test") }),
+            ("候选被排除", { store in
+                store.jevEnabled = true
+                store.saveJevAPIKey("sk-test")
+                store.excludedApps = "com.test"
+                var clip = Clip.sample("条目", source: "Test")
+                clip.bundleID = "com.test"
+                store.insert(clip)
+            })
+        ]
+        for (label, arrange) in cases {
+            let store = store()
+            arrange(store)
+            store.requestSuggestion()
+            let outcome = store.jevOutcome
+            guard case .declined(let reason) = outcome else {
+                XCTFail("\(label) 应当给出「没有推荐」和原因，实际是 \(String(describing: outcome))")
+                continue
+            }
+            XCTAssertFalse(reason.isEmpty, label)
+            XCTAssertFalse(store.jevRunning, label)
+        }
+    }
+
+    func testRunningIsReportedWhileTheRequestIsInFlight() {
+        let store = store()
+        store.insert(Clip.sample("条目", source: "Test"))
+        store.jevEnabled = true
+        stubRequest(store)
+        store.requestSuggestion()
+        XCTAssertEqual(store.jevOutcome, .running)
+        XCTAssertEqual(store.jevOutcome, JevOutcome.running)
+        store.suggestionTask?.cancel()
+    }
+
+    func testSuggestedOutcomeCarriesTheSuggestion() {
+        let store = store()
+        let clip = Clip.sample("条目", source: "Test")
+        store.insert(clip)
+        store.suggestion = suggestion(clip)
+        store.suggestionClips = [clip.id: clip]
+        guard case .suggested(let value)? = store.jevOutcome else {
+            return XCTFail("有推荐时终态应当是 .suggested")
+        }
+        XCTAssertEqual(value.clipID, clip.id)
+    }
+
+    func testEveryManualTriggerAnnouncesItselfOnDidChangeJevState() {
+        let store = store()
+        var signals = 0
+        let observer = store.didChangeJevState.sink { signals += 1 }
+        store.insert(Clip.sample("条目", source: "Test"))
+        store.jevEnabled = true
+        store.requestSuggestion()
+        // 订阅方靠这个信号读新状态：`@Published` 在赋值前发值，读到的会是旧值。
+        XCTAssertGreaterThan(signals, 0)
+        withExtendedLifetime(observer) {}
+    }
+
+    func testRepeatedTriggersReuseTheFreshResultAndForceReasks() {
+        let store = store()
+        store.insert(Clip.sample("条目", source: "Test"))
+        store.jevEnabled = true
+        stubRequest(store)
+        store.requestSuggestion()
+        XCTAssertTrue(store.jevRunning)
+        let fingerprint = store.lastJevFingerprint
+        store.suggestionTask?.cancel()
+        store.jevRunning = false
+        // 装作上一次已经成功，指纹与时间都还新。
+        let clip = store.filtered[0]
+        store.suggestion = suggestion(clip)
+        store.suggestionClips = [clip.id: clip]
+        store.lastJevFingerprint = fingerprint
+        store.lastJevRequestAt = Date()
+
+        // 同样的场景再按一次不该重复计费。
+        store.requestSuggestion()
+        XCTAssertFalse(store.jevRunning)
+        // 明确的「重问」要真的重新推断。
+        store.requestSuggestion(force: true)
+        XCTAssertTrue(store.jevRunning)
+        store.suggestionTask?.cancel()
     }
 
     func testJevSettingsPersistAcrossRestarts() {
@@ -616,9 +803,6 @@ final class JevSlotTests: XCTestCase {
         first.jevModel = "jev-1.13.0"
         first.jevCandidateLimit = 5
         first.jevThreshold = 0.75
-        first.jevAutoPopover = false
-        first.jevPopoverSeconds = 20
-        first.jevAutoOnFocus = true
         first.jevIncludeFocusDetail = true
         first.jevTriggerHotKey = HotKeyShortcut(keyCode: 38, modifiers: HotKeyShortcut.control, key: "J")
 
@@ -630,9 +814,6 @@ final class JevSlotTests: XCTestCase {
         XCTAssertEqual(second.jevModel, "jev-1.13.0")
         XCTAssertEqual(second.jevCandidateLimit, 5)
         XCTAssertEqual(second.jevThreshold, 0.75, accuracy: 0.0001)
-        XCTAssertFalse(second.jevAutoPopover)
-        XCTAssertEqual(second.jevPopoverSeconds, 20)
-        XCTAssertTrue(second.jevAutoOnFocus)
         XCTAssertTrue(second.jevIncludeFocusDetail)
         XCTAssertEqual(second.jevTriggerHotKey.modifiers, HotKeyShortcut.control)
     }
@@ -651,8 +832,6 @@ final class JevSlotTests: XCTestCase {
         XCTAssertEqual(store.effectiveBaseURL, JevClient.Configuration.officialBaseURL)
         XCTAssertEqual(store.jevCandidateLimit, JevRequestBuilder.defaultCandidateLimit)
         XCTAssertEqual(store.jevThreshold, 0.6, accuracy: 0.0001)
-        XCTAssertTrue(store.jevAutoPopover)
-        XCTAssertEqual(store.jevPopoverSeconds, 10)
         XCTAssertEqual(store.jevTriggerHotKey, .jevDefault)
         XCTAssertEqual(HotKeyShortcut.jevDefault.display, "⌃⌘J")
     }
@@ -661,43 +840,141 @@ final class JevSlotTests: XCTestCase {
         let store = store()
         store.insert(Clip.sample("条目", source: "Test"))
         store.jevEnabled = true
-        store.requestSuggestion(trigger: .manual)
+        store.requestSuggestion()
         // 没有密钥时应该在本地就被挡住，而不是发出一个注定 401 的请求。
         XCTAssertEqual(store.jevStatus, JevError.notConfigured.localizedDescription)
         XCTAssertFalse(store.jevRunning)
-        XCTAssertFalse(store.hasSuggestionSlot)
-    }
-
-    func testAutomaticTriggersAreThrottledButManualOnesAreNot() {
-        let store = store()
-        store.insert(Clip.sample("条目", source: "Test"))
-        store.jevEnabled = true
-        // 指向一个必定拒绝连接的地址，测试不会真的发请求出去。
-        store.jevProvider = .custom
-        store.jevBaseURL = "http://127.0.0.1:1"
-        XCTAssertTrue(store.saveJevAPIKey("sk-test"))
-        store.lastJevRequestAt = Date()
-        store.lastJevFingerprint = "fingerprint"
-
-        // 自动触发要节流，否则连续切窗口会打爆限流。
-        store.requestSuggestion(trigger: .focus)
-        XCTAssertFalse(store.jevRunning)
-        XCTAssertNil(store.jevStatus)
-        // 手动触发是用户明确要求的，不受最小间隔限制。
-        store.requestSuggestion(trigger: .manual)
-        XCTAssertTrue(store.jevRunning)
-        store.suggestionTask?.cancel()
+        XCTAssertNil(store.suggestion)
     }
 
     func testDisabledOrPausedNeverRequests() {
         let store = store()
         store.insert(Clip.sample("条目", source: "Test"))
         store.saveJevAPIKey("sk-test")
-        store.requestSuggestion(trigger: .manual)
+        store.requestSuggestion()
         XCTAssertFalse(store.jevRunning)
+        XCTAssertEqual(store.jevStatus, "Jev 未启用，请在设置里开启")
         store.jevEnabled = true
         store.paused = true
-        store.requestSuggestion(trigger: .manual)
+        store.requestSuggestion()
         XCTAssertFalse(store.jevRunning)
+        XCTAssertEqual(store.jevStatus, "已暂停记录，Jev 不会读取剪切板")
+    }
+}
+
+final class StatusIconStateTests: XCTestCase {
+    func testLoadingWinsOverTheSuggestionBadge() {
+        // 正在推断时转圈比圆点更该被看到，重问时两者会同时为真。
+        XCTAssertEqual(StatusIconState(loading: true, hasSuggestion: true), .loading)
+        XCTAssertEqual(StatusIconState(loading: true, hasSuggestion: false), .loading)
+        XCTAssertEqual(StatusIconState(loading: false, hasSuggestion: true), .suggestion)
+        XCTAssertEqual(StatusIconState(loading: false, hasSuggestion: false), .idle)
+    }
+
+    func testOnlyLoadingSwapsTheSymbolAndRotates() {
+        XCTAssertEqual(StatusIconState.idle.symbolName, "square.on.square")
+        XCTAssertEqual(StatusIconState.suggestion.symbolName, "square.on.square")
+        XCTAssertEqual(StatusIconState.loading.symbolName, "circle.dotted")
+        XCTAssertTrue(StatusIconState.loading.rotates)
+        XCTAssertFalse(StatusIconState.idle.rotates)
+        XCTAssertFalse(StatusIconState.suggestion.rotates)
+        XCTAssertFalse(StatusIconState.loading.showsBadge)
+        XCTAssertTrue(StatusIconState.suggestion.showsBadge)
+    }
+
+    /// 图标换了但读屏读不出状态，等于没换。
+    func testEveryStateHasItsOwnAccessibilityLabel() {
+        let labels = [StatusIconState.idle, .loading, .suggestion].map(\.accessibilityLabel)
+        XCTAssertEqual(Set(labels).count, 3)
+        for label in labels { XCTAssertFalse(label.isEmpty) }
+    }
+}
+
+final class SuggestionPanelLayoutTests: XCTestCase {
+    private let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    private let size = NSSize(width: SuggestionPanelLayout.width, height: 300)
+
+    private func frame(_ mouse: NSPoint) -> NSRect {
+        SuggestionPanelLayout.frame(size: size, mouse: mouse, visible: visible)
+    }
+
+    func testDefaultsToTheLowerRightOfThePointer() {
+        let result = frame(NSPoint(x: 400, y: 500))
+        XCTAssertEqual(result.minX, 400 + SuggestionPanelLayout.cursorGap)
+        XCTAssertEqual(result.maxY, 500 - SuggestionPanelLayout.cursorGap)
+        XCTAssertEqual(result.size, size)
+    }
+
+    func testFlipsToTheLeftWhenTheRightEdgeIsTooClose() {
+        let mouse = NSPoint(x: 1400, y: 500)
+        let result = frame(mouse)
+        XCTAssertEqual(result.maxX, mouse.x - SuggestionPanelLayout.cursorGap)
+        XCTAssertGreaterThanOrEqual(result.minX, SuggestionPanelLayout.screenMargin)
+    }
+
+    func testFlipsAboveWhenTheBottomEdgeIsTooClose() {
+        let mouse = NSPoint(x: 400, y: 100)
+        let result = frame(mouse)
+        XCTAssertEqual(result.minY, mouse.y + SuggestionPanelLayout.cursorGap)
+        XCTAssertLessThanOrEqual(result.maxY, visible.maxY - SuggestionPanelLayout.screenMargin)
+    }
+
+    /// 指针贴角时两边都放不下，必须仍然整块落在可视区域里。
+    func testClampsIntoTheVisibleFrameOnEveryCorner() {
+        let corners = [NSPoint(x: 0, y: 0), NSPoint(x: 1440, y: 900),
+                       NSPoint(x: 1440, y: 0), NSPoint(x: 0, y: 900)]
+        for mouse in corners {
+            let result = frame(mouse)
+            XCTAssertGreaterThanOrEqual(result.minX, visible.minX + SuggestionPanelLayout.screenMargin, "\(mouse)")
+            XCTAssertLessThanOrEqual(result.maxX, visible.maxX - SuggestionPanelLayout.screenMargin, "\(mouse)")
+            XCTAssertGreaterThanOrEqual(result.minY, visible.minY + SuggestionPanelLayout.screenMargin, "\(mouse)")
+            XCTAssertLessThanOrEqual(result.maxY, visible.maxY - SuggestionPanelLayout.screenMargin, "\(mouse)")
+        }
+    }
+
+    /// 副屏可能比主屏矮，浮窗不能被顶到屏幕外面去。
+    func testClampsIntoAShortScreen() {
+        let short = NSRect(x: 0, y: -200, width: 800, height: 300)
+        let result = SuggestionPanelLayout.frame(size: NSSize(width: 344, height: 600),
+                                                mouse: NSPoint(x: 400, y: -100), visible: short)
+        XCTAssertEqual(result.minY, short.minY + SuggestionPanelLayout.screenMargin)
+    }
+
+    func testHeightFollowsTheState() {
+        let suggestion = JevSuggestion(clipID: UUID(), title: "t", kind: .text, source: "s",
+                                       confidence: 0.9, probabilities: [:], sensitivity: .personal,
+                                       sensitivityConfidence: 0.9, targetApp: "Xcode", createdAt: Date())
+        XCTAssertEqual(SuggestionPanelLayout.height(outcome: .running, alternatives: 0, masked: false),
+                       SuggestionPanelLayout.runningHeight)
+        XCTAssertEqual(SuggestionPanelLayout.height(outcome: nil, alternatives: 0, masked: false),
+                       SuggestionPanelLayout.runningHeight)
+        XCTAssertEqual(SuggestionPanelLayout.height(outcome: .declined("没有推荐"), alternatives: 0, masked: false),
+                       SuggestionPanelLayout.declinedHeight)
+
+        let plain = SuggestionPanelLayout.height(outcome: .suggested(suggestion), alternatives: 0, masked: false)
+        let masked = SuggestionPanelLayout.height(outcome: .suggested(suggestion), alternatives: 0, masked: true)
+        XCTAssertEqual(masked - plain, SuggestionPanelLayout.maskNoteHeight)
+
+        let withAlternatives = SuggestionPanelLayout.height(outcome: .suggested(suggestion), alternatives: 2, masked: true)
+        XCTAssertEqual(withAlternatives - masked,
+                       SuggestionPanelLayout.alternativesTitleHeight + 2 * SuggestionPanelLayout.alternativeRowHeight)
+    }
+
+    /// 列表最多列 `maxAlternatives` 条，高度也必须跟着封顶，否则底栏会被推出窗口。
+    func testHeightStopsGrowingAfterTheVisibleAlternatives() {
+        let suggestion = JevSuggestion(clipID: UUID(), title: "t", kind: .text, source: "s",
+                                       confidence: 0.9, probabilities: [:], sensitivity: .public,
+                                       sensitivityConfidence: 0.9, targetApp: "Xcode", createdAt: Date())
+        let capped = SuggestionPanelLayout.height(outcome: .suggested(suggestion),
+                                                 alternatives: SuggestionPanelLayout.maxAlternatives, masked: false)
+        XCTAssertEqual(SuggestionPanelLayout.height(outcome: .suggested(suggestion),
+                                                   alternatives: SuggestionPanelLayout.maxAlternatives + 6, masked: false),
+                       capped)
+    }
+
+    func testSizeKeepsTheFixedWidth() {
+        let size = SuggestionPanelLayout.size(outcome: .running, alternatives: 0, masked: false)
+        XCTAssertEqual(size.width, SuggestionPanelLayout.width)
+        XCTAssertEqual(size.height, SuggestionPanelLayout.runningHeight)
     }
 }

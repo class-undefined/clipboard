@@ -140,39 +140,22 @@ struct ClipboardView: View {
     }
     private var cards: some View {
         GeometryReader { geometry in
-        let list = store.cardStripClips
-        let showsSuggestion = store.hasSuggestionSlot
+        let list = store.filtered
         let height = min(PanelLayout.cardHeight, max(150, geometry.size.height - 30))
         let range = CardRenderWindow.range(offset: scrollFeedback.offset,
-            viewport: max(0, geometry.size.width - 2 * (PanelLayout.inset - 2)), count: list.count + (showsSuggestion ? 1 : 0))
+            viewport: max(0, geometry.size.width - 2 * (PanelLayout.inset - 2)), count: list.count)
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: CardRenderWindow.spacing) {
-                    if showsSuggestion, let suggestion = store.suggestion, let suggested = store.suggestionClip {
-                        WindowedCardSlot(active: range.contains(0), height: height) {
-                            SuggestionCard(suggestion: suggestion, clip: suggested,
-                                           selected: store.suggestionFocused, height: height,
-                                           use: { useClip(suggested, false) },
-                                           dismiss: { store.dismissSuggestion() })
-                                .padding(.horizontal, 2)
-                                .onTapGesture(count: 2) { useClip(suggested, false) }
-                                .onTapGesture { store.suggestionFocused = true; searchFocused = false }
-                                .onHover { if $0 { selectHovered(suggestionSlot: true) } }
-                                .onContinuousHover { phase in
-                                    if case .active = phase { selectHovered(suggestionSlot: true) }
-                                }
-                        }.id(ClipboardStore.suggestionSlotID)
-                    }
                     ForEach(Array(list.enumerated()), id: \.element.id) { index, clip in
-                        let stripIndex = index + (showsSuggestion ? 1 : 0)
-                        WindowedCardSlot(active: range.contains(stripIndex), height: height) {
-                            ClipCard(clip: clip, shortcutNumber: store.shortcutNumber(forStripIndex: stripIndex),
-                                     selected: store.highlightedClipID == clip.id,
+                        WindowedCardSlot(active: range.contains(index), height: height) {
+                            ClipCard(clip: clip, shortcutNumber: store.shortcutNumber(forStripIndex: index),
+                                     selected: store.selected?.id == clip.id,
                                      height: height,
                                      pin: { store.pin(clip) })
                                 .padding(.horizontal, 2)
                                 .onTapGesture(count: 2) { useClip(clip, false) }
-                                .onTapGesture { store.suggestionFocused = false; store.selectedID = clip.id; searchFocused = false }
+                                .onTapGesture { store.selectedID = clip.id; searchFocused = false }
                                 .onHover { if $0 { selectHovered(clip.id) } }
                                 .onContinuousHover { phase in
                                     if case .active = phase { selectHovered(clip.id) }
@@ -201,7 +184,7 @@ struct ClipboardView: View {
                 if let id = leadingSlotID { proxy.scrollTo(id, anchor: .leading) }
             }
             .onChange(of: store.selectionScrollRequest) { _, _ in
-                if let id = store.focusedSlotID {
+                if let id = store.selectedID {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { proxy.scrollTo(id) }
                 }
             }
@@ -218,22 +201,13 @@ struct ClipboardView: View {
         }
     }
     /// 卡片带最前面的槽位，用于把视图滚回起点。
-    private var leadingSlotID: UUID? {
-        store.hasSuggestionSlot ? ClipboardStore.suggestionSlotID : store.cardStripClips.first?.id
-    }
+    private var leadingSlotID: UUID? { store.filtered.first?.id }
     private func selectHovered(_ id: UUID) {
         let location = NSEvent.mouseLocation
         // Scrolling under a stationary pointer must not steal keyboard selection.
         guard location != lastHoverLocation else { return }
         lastHoverLocation = location
-        store.suggestionFocused = false
         store.selectedID = id
-    }
-    private func selectHovered(suggestionSlot: Bool) {
-        let location = NSEvent.mouseLocation
-        guard location != lastHoverLocation else { return }
-        lastHoverLocation = location
-        store.suggestionFocused = suggestionSlot
     }
     private var emptyState: some View {
         HStack(spacing: 34) {
@@ -251,6 +225,13 @@ struct ClipboardView: View {
                 }
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    /// 底栏右侧的 Jev 状态。推荐只在指针旁的浮窗里出现，主面板这里只负责
+    /// 说明「为什么没有推荐」——没有它的话「没有推荐」和「请求失败」长得一模一样。
+    private var jevFooterStatus: String? {
+        guard store.jevEnabled else { return nil }
+        if store.jevRunning { return "Jev 正在推断…" }
+        return store.jevStatus
     }
     private var footer: some View {
         HStack(spacing: 8) {
@@ -279,6 +260,9 @@ struct ClipboardView: View {
             } else if let toast = store.toast {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(Color(hex: "78A28B"))
                 Text(toast).foregroundStyle(Theme.ink).lineLimit(1).help(toast)
+            } else if let status = jevFooterStatus {
+                Image(systemName: "sparkles").foregroundStyle(Theme.accent)
+                Text(status).lineLimit(1).help(status)
             } else {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
@@ -605,13 +589,16 @@ struct SettingsView: View {
                 Text(connectionResult).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
         }
+        if let status = store.jevStatus {
+            Label("最近一次推断：\(status)", systemImage: "sparkles")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        }
         HStack(alignment: .center) {
-            Text("手动触发键")
+            Text("触发键")
             Spacer()
             ShortcutRecorder(shortcut: $store.jevTriggerHotKey).frame(width: 132, height: 28)
         }.frame(height: 32)
-        Toggle("切换到输入框时自动推荐", isOn: $store.jevAutoOnFocus)
-        Text("需要辅助功能权限；仅在切到可输入控件时触发，并做去重与节流（最快 \(Int(ClipboardStore.jevMinimumInterval)) 秒一次）。")
+        Text("推荐只在按下 \(store.jevTriggerHotKey.display) 或点菜单栏的「✦ 让 Jev 推荐」时推断，在指针旁弹出浮窗；不会因为你切到输入框就自动请求。")
             .font(.caption).foregroundStyle(.secondary)
         Toggle("把窗口标题与焦点输入框文本一起发送", isOn: $store.jevIncludeFocusDetail)
         Text(store.jevIncludeFocusDetail
@@ -626,14 +613,8 @@ struct SettingsView: View {
             Stepper("", value: $store.jevCandidateLimit,
                     in: JevRequestBuilder.candidateLimitRange).labelsHidden()
         }
-        Text("低于门槛时不打扰你。候选越多越准，请求也越大。").font(.caption).foregroundStyle(.secondary)
-        Toggle("有推荐时自动弹出浮窗", isOn: $store.jevAutoPopover)
-        HStack {
-            Text("浮窗停留 \(store.jevPopoverSeconds) 秒")
-            Slider(value: Binding(get: { Double(store.jevPopoverSeconds) },
-                                  set: { store.jevPopoverSeconds = Int($0) }), in: 3...60, step: 1).frame(width: 160)
-            Spacer()
-        }
+        Text("低于门槛时浮窗会说明原因，不会给出推荐。候选越多越准，请求也越大。")
+            .font(.caption).foregroundStyle(.secondary)
         VStack(alignment: .leading, spacing: 4) {
             Label("隐私说明", systemImage: "exclamationmark.shield").font(.caption.weight(.semibold))
             Text("开启 Jev 后，剪切板内容会离开本机：条目摘要、应用名（可选窗口标题与输入框文本）会发送到你配置的服务地址。密码、令牌等敏感串在发送前会被掩码；被判定为敏感的内容在界面上也只显示掩码，粘贴时仍是原文。推荐结果由第三方模型给出，请自行确认。")

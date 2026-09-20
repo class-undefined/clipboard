@@ -1,70 +1,71 @@
 import AppKit
 
-/// Jev 推荐的编排：取候选、发请求、门控、维护推荐槽位。
+/// Jev 推荐的编排：取候选、发请求、门控、维护可选列表。
 /// 判定规则都在这里，`JevClient` 只负责传输。
 extension ClipboardStore {
-    /// 自动触发之间的最小间隔，避免连续焦点变化打爆限流。
-    static let jevMinimumInterval: TimeInterval = 8
-    /// 面板打开时，缓存结果超过这个时长才重新请求。
-    static let jevPanelRefreshInterval: TimeInterval = 30
+    /// 指纹没变时复用上一次结果的时间窗。连按两次快捷键不该重复计费。
+    static let jevReuseInterval: TimeInterval = 30
 
     var effectiveBaseURL: String {
         jevProvider == .official ? JevClient.Configuration.officialBaseURL : jevBaseURL
     }
 
-    // MARK: - 槽位状态
+    // MARK: - 派生状态
 
-    var hasSuggestionSlot: Bool { suggestion != nil && suggestionClip != nil }
-
-    /// 卡片带里要渲染的条目。推荐条目已经在最前面的槽位展示，不再重复出现。
-    var cardStripClips: [Clip] {
-        guard let suggestionClip else { return filtered }
-        return filtered.filter { $0.id != suggestionClip.id }
+    /// 浮窗与菜单栏图标共用的唯一真相：三种终态之外没有第四种「什么都没有」。
+    var jevOutcome: JevOutcome? {
+        if jevRunning { return .running }
+        if let suggestion { return .suggested(suggestion) }
+        if let jevStatus { return .declined(jevStatus) }
+        return nil
     }
 
-    /// 回车/取用当前高亮项：推荐槽位被选中时取推荐内容。
-    var activeClip: Clip? {
-        guard hasSuggestionSlot, suggestionFocused else { return selected }
-        return suggestionClip
+    var suggestionClip: Clip? {
+        guard let suggestion else { return nil }
+        return suggestionClips[suggestion.clipID]
     }
 
-    /// 卡片高亮用的 id。推荐槽位被选中时，普通卡片都不高亮。
-    var highlightedClipID: UUID? {
-        guard hasSuggestionSlot, suggestionFocused else { return selected?.id }
-        return Self.suggestionSlotID
+    /// 首选在前、备选按概率降序，且都已经配上本地条目。
+    /// 备选没有做过敏感度判定，一律按 `JevGating.fallbackLevel` 掩码——宁可多掩码。
+    var jevChoices: [JevChoice] {
+        guard let suggestion else { return [] }
+        var choices: [JevChoice] = []
+        if let clip = suggestionClips[suggestion.clipID] {
+            choices.append(JevChoice(clip: clip, level: suggestion.sensitivity,
+                                     probability: suggestion.confidence, isTop: true))
+        }
+        for alternative in suggestion.alternatives {
+            guard let clip = suggestionClips[alternative.clipID] else { continue }
+            choices.append(JevChoice(clip: clip, level: JevGating.fallbackLevel,
+                                     probability: alternative.probability, isTop: false))
+        }
+        return choices
     }
 
-    /// 滚动目标：推荐槽位有固定 id，和真实条目不会冲突。
-    var focusedSlotID: UUID? {
-        hasSuggestionSlot && suggestionFocused ? Self.suggestionSlotID : selectedID
-    }
-
-    /// 卡片底部的 ⌘n 序号。有推荐时从 ⌘2 开始。
+    /// 卡片底部的 ⌘n 序号。主面板不再有推荐槽位，所以从 ⌘1 起。
     func shortcutNumber(forStripIndex index: Int) -> Int? {
-        let number = index + (hasSuggestionSlot ? 2 : 1)
+        let number = index + 1
         return number <= 9 ? number : nil
     }
 
-    /// ⌘1–9 的取用目标。有推荐时 ⌘1 就是推荐内容。
     func numberedClip(_ number: Int) -> Clip? {
         guard number >= 1 else { return nil }
-        if hasSuggestionSlot {
-            if number == 1 { return suggestionClip }
-            let index = number - 2
-            return filtered.indices.contains(index) ? filtered[index] : nil
-        }
         let index = number - 1
         return filtered.indices.contains(index) ? filtered[index] : nil
     }
 
     // MARK: - 演示
 
-    /// `--demo --demo-suggestion` 下塞一条假推荐。
-    /// 真实推荐要连服务、要凭据，设计评审时没法复现，所以留一个纯本地的入口。
-    /// 它不写 `lastJevFingerprint`，也不会被任何请求路径读到。
+    /// `--demo --demo-suggestion` 下塞一条假推荐，用来在设计评审时看浮窗。
+    /// 真实推荐要连服务、要凭据，没法复现，所以留一个纯本地的入口。
     func loadDemoSuggestion() {
         guard let target = clips.first(where: { $0.kind == .code }) ?? clips.first else { return }
-        let sample = JevSuggestion(
+        let others = clips.filter { $0.id != target.id }.prefix(3)
+        let alternatives = others.enumerated().map { index, clip in
+            JevAlternative(clipID: clip.id, title: clip.title, kind: clip.kind,
+                           source: clip.source, probability: [0.11, 0.06, 0.03][index])
+        }
+        suggestion = JevSuggestion(
             clipID: target.id,
             title: target.title,
             kind: target.kind,
@@ -74,11 +75,12 @@ extension ClipboardStore {
             sensitivity: .personal,
             sensitivityConfidence: 0.72,
             targetApp: "Xcode",
-            createdAt: Date()
+            createdAt: Date(),
+            alternatives: alternatives
         )
-        suggestion = sample
-        suggestionClip = target
-        suggestionFocused = true
+        suggestionClips = Dictionary(uniqueKeysWithValues: clips.map { ($0.id, $0) })
+        jevStatus = "推荐「\(target.title)」，置信度 87%"
+        didChangeJevState.send()
     }
 
     // MARK: - 凭据
@@ -118,21 +120,28 @@ extension ClipboardStore {
 
     // MARK: - 推断
 
-    func requestSuggestion(trigger: JevTrigger, target: NSRunningApplication? = nil) {
-        guard jevEnabled, !demo, !paused else { return }
-        guard hasJevAPIKey else {
-            // 手动按下快捷键却什么都没发生是最难排查的失败，必须给出原因。
-            if trigger == .manual {
-                jevStatus = JevError.notConfigured.localizedDescription
-                notify(JevError.notConfigured.localizedDescription)
-            }
+    /// 用户明确要求的推断。每一条提前返回的分支都会写下 `jevStatus`，
+    /// 所以调用方读完 `jevOutcome` 一定拿得到「加载中 / 有推荐 / 为什么没有推荐」。
+    ///
+    /// `force` 为真时跳过指纹复用，用于「重问」这类明确的重新推断请求。
+    func requestSuggestion(force: Bool = false) {
+        guard !demo else { return }
+        guard jevEnabled else {
+            jevStatus = "Jev 未启用，请在设置里开启"
+            didChangeJevState.send()
             return
         }
-        if jevRunning, trigger != .manual { return }
-        if trigger != .manual, let last = lastJevRequestAt,
-           Date().timeIntervalSince(last) < Self.jevMinimumInterval { return }
-        if trigger == .panelOpen, lastJevFingerprint != nil, let last = lastJevRequestAt,
-           Date().timeIntervalSince(last) < Self.jevPanelRefreshInterval { return }
+        guard !paused else {
+            jevStatus = "已暂停记录，Jev 不会读取剪切板"
+            didChangeJevState.send()
+            return
+        }
+        guard hasJevAPIKey else {
+            jevStatus = JevError.notConfigured.localizedDescription
+            didChangeJevState.send()
+            return
+        }
+        guard !jevRunning else { return }
 
         let range = JevRequestBuilder.candidateLimitRange
         let limit = min(max(jevCandidateLimit, range.lowerBound), range.upperBound)
@@ -152,15 +161,21 @@ extension ClipboardStore {
             return
         }
 
-        let app = target ?? NSWorkspace.shared.frontmostApplication
-        let context = AppContextReader.context(for: app, includeFocusDetail: jevIncludeFocusDetail)
+        let context = AppContextReader.context(for: NSWorkspace.shared.frontmostApplication,
+                                               includeFocusDetail: jevIncludeFocusDetail)
         let fingerprint = JevRequestBuilder.fingerprint(context: context, candidates: candidates)
-        if trigger == .panelOpen, fingerprint == lastJevFingerprint, suggestion != nil { return }
+        if !force, fingerprint == lastJevFingerprint, suggestion != nil,
+           let last = lastJevRequestAt, Date().timeIntervalSince(last) < Self.jevReuseInterval {
+            // 场景与候选都没变，复用上一次的结果，别为同一个问题付两次钱。
+            didChangeJevState.send()
+            return
+        }
 
         suggestionTask?.cancel()
         jevRunning = true
         lastJevRequestAt = Date()
         lastJevFingerprint = fingerprint
+        didChangeJevState.send()
         let client = JevClient(configuration: JevClient.Configuration(baseURL: effectiveBaseURL,
                                                                     apiKey: jevAPIKey,
                                                                     model: jevModel))
@@ -170,15 +185,15 @@ extension ClipboardStore {
                 let decision = try await client.suggest(context: context, candidates: candidates,
                                                         threshold: threshold)
                 guard !Task.isCancelled else { return }
-                self?.apply(decision, summaries: summaries, trigger: trigger)
+                self?.apply(decision, summaries: summaries)
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.applyFailure(error, trigger: trigger)
+                self?.applyFailure(error)
             }
         }
     }
 
-    private func apply(_ decision: JevDecision, summaries: [Clip], trigger: JevTrigger) {
+    private func apply(_ decision: JevDecision, summaries: [Clip]) {
         jevRunning = false
         jevStatus = decision.summary
         guard let value = decision.suggestion else {
@@ -186,26 +201,25 @@ extension ClipboardStore {
             return
         }
         suggestion = value
-        suggestionClip = summaries.first { $0.id == value.clipID }
-        suggestionFocused = true
+        // 备选也能被选中粘贴，所以摘要要覆盖到每一条候选。
+        suggestionClips = Dictionary(uniqueKeysWithValues: summaries.map { ($0.id, $0) })
+        didChangeJevState.send()
     }
 
-    private func applyFailure(_ error: Error, trigger: JevTrigger) {
+    private func applyFailure(_ error: Error) {
         jevRunning = false
-        let message = error.localizedDescription
-        jevStatus = message
+        jevStatus = error.localizedDescription
         if case JevError.unauthorized = error {
             clearSuggestion()
-            jevKeyError = message
+            jevKeyError = error.localizedDescription
         }
-        // 自动触发失败不打扰用户，只在底栏留一条状态。
-        if trigger == .manual { notify(message) }
+        didChangeJevState.send()
     }
 
     func clearSuggestion() {
         suggestion = nil
-        suggestionClip = nil
-        suggestionFocused = false
+        suggestionClips = [:]
+        didChangeJevState.send()
     }
 
     func dismissSuggestion() {

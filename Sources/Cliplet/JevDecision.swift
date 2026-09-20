@@ -67,8 +67,27 @@ enum JevGating {
                                        sensitivity: sensitivity.level,
                                        sensitivityConfidence: sensitivity.confidence,
                                        targetApp: context.appName,
-                                       createdAt: now)
+                                       createdAt: now,
+                                       alternatives: alternatives(probabilities: probabilities,
+                                                                  candidates: candidates,
+                                                                  excluding: pick))
         return JevDecision(outcome: .suggested(suggestion), model: response.model, usage: response.usage)
+    }
+
+    /// 除首选外概率较高的候选，按概率降序。
+    /// `uncertain` 不是候选，遍历 `candidates` 天然把它排除在外。
+    static func alternatives(probabilities: [String: Double],
+                             candidates: [JevCandidate],
+                             excluding pick: String) -> [JevAlternative] {
+        candidates
+            .filter { $0.id != pick }
+            .compactMap { candidate in
+                guard let probability = probabilities[candidate.id] else { return nil }
+                return JevAlternative(clipID: candidate.clipID, title: candidate.title,
+                                      kind: candidate.kind, source: candidate.source,
+                                      probability: probability)
+            }
+            .sorted { $0.probability > $1.probability }
     }
 
     private static func sensitivity(for candidate: JevCandidate,

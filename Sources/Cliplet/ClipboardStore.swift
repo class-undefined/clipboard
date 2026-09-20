@@ -12,6 +12,9 @@ final class ClipboardStore: ObservableObject {
     @Published private(set) var selectionScrollRequest = 0
     @Published private(set) var scrollToStartRequest = 0
     let didCopy = PassthroughSubject<Void, Never>()
+    /// Jev 状态变了。`@Published` 的 publisher 在赋值**之前**发值，
+    /// 订阅方读到的会是旧值——浮窗与菜单栏图标要靠这个信号读新值。
+    let didChangeJevState = PassthroughSubject<Void, Never>()
     @Published var toast: String?
     @Published var paused = false {
         didSet { lastChange = monitoredPasteboard.changeCount }
@@ -40,9 +43,6 @@ final class ClipboardStore: ObservableObject {
 
     // MARK: - Jev 智能推荐
 
-    /// 推荐卡片的固定槽位 id。与真实条目 id 分开，避免 ScrollView 里出现重复标识。
-    static let suggestionSlotID = UUID(uuidString: "C11F7E70-0000-4000-A000-000000000001")!
-
     @Published var jevEnabled = false {
         didSet { persist(jevEnabled, "jevEnabled"); if !jevEnabled { clearSuggestion() } }
     }
@@ -61,15 +61,6 @@ final class ClipboardStore: ObservableObject {
     @Published var jevThreshold = 0.6 {
         didSet { persist(jevThreshold, "jevThreshold") }
     }
-    @Published var jevAutoPopover = true {
-        didSet { persist(jevAutoPopover, "jevAutoPopover") }
-    }
-    @Published var jevPopoverSeconds = 10 {
-        didSet { persist(jevPopoverSeconds, "jevPopoverSeconds") }
-    }
-    @Published var jevAutoOnFocus = false {
-        didSet { persist(jevAutoOnFocus, "jevAutoOnFocus") }
-    }
     @Published var jevIncludeFocusDetail = false {
         didSet { persist(jevIncludeFocusDetail, "jevIncludeFocusDetail") }
     }
@@ -84,9 +75,8 @@ final class ClipboardStore: ObservableObject {
     @Published var jevStatus: String?
     @Published var jevRunning = false
     @Published var suggestion: JevSuggestion?
-    /// 推荐条目在历史里的摘要，卡片与浮窗都只用这份轻量副本。
-    @Published var suggestionClip: Clip?
-    @Published var suggestionFocused = false
+    /// 候选在历史里的摘要，按 id 索引。浮窗只读这份轻量副本，任何一条都能取用。
+    @Published var suggestionClips: [UUID: Clip] = [:]
     static let pageSize = 40
     @Published private(set) var totalCount = 0
     @Published private(set) var pageOffset = 0
@@ -130,7 +120,6 @@ final class ClipboardStore: ObservableObject {
         jevProvider = JevProvider(rawValue: defaults.string(forKey: "jevProvider") ?? "") ?? .official
         jevBaseURL = defaults.string(forKey: "jevBaseURL") ?? JevClient.Configuration.officialBaseURL
         jevModel = defaults.string(forKey: "jevModel") ?? JevClient.Configuration.defaultModel
-        jevAutoOnFocus = defaults.bool(forKey: "jevAutoOnFocus")
         jevIncludeFocusDetail = defaults.bool(forKey: "jevIncludeFocusDetail")
         if let data = defaults.data(forKey: "jevTriggerHotKey"),
            let value = try? JSONDecoder().decode(HotKeyShortcut.self, from: data) { jevTriggerHotKey = value }
@@ -140,12 +129,6 @@ final class ClipboardStore: ObservableObject {
         }
         if defaults.object(forKey: "jevThreshold") != nil {
             jevThreshold = defaults.double(forKey: "jevThreshold")
-        }
-        if defaults.object(forKey: "jevAutoPopover") != nil {
-            jevAutoPopover = defaults.bool(forKey: "jevAutoPopover")
-        }
-        if defaults.object(forKey: "jevPopoverSeconds") != nil {
-            jevPopoverSeconds = defaults.integer(forKey: "jevPopoverSeconds")
         }
         self.archiveURL = archiveURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Cliplet/history.json")
@@ -336,21 +319,6 @@ final class ClipboardStore: ObservableObject {
     }
     func step(_ delta: Int) {
         let list = filtered
-        // 推荐槽位在卡片带最前面，方向键要能进得去也出得来。
-        if hasSuggestionSlot {
-            if suggestionFocused {
-                guard delta > 0 else { return }
-                suggestionFocused = false
-                selectedID = list.first?.id
-                selectionScrollRequest &+= 1
-                return
-            }
-            if delta < 0, selectedID == list.first?.id {
-                suggestionFocused = true
-                selectionScrollRequest &+= 1
-                return
-            }
-        }
         if !demo, delta > 0, selectedID == list.last?.id, hasNextPage { nextPage(); return }
         if !demo, delta < 0, selectedID == list.first?.id, hasPreviousPage {
             previousPage(); selectedID = clips.last?.id; selectionScrollRequest &+= 1; return

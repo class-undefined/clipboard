@@ -163,6 +163,16 @@ enum MaskLevel: String, CaseIterable, Codable {
     var needsMasking: Bool { self != .public }
 }
 
+/// 没被选中、但概率可观的候选。浮窗把它们列出来让用户改选。
+struct JevAlternative: Identifiable, Equatable {
+    let clipID: UUID
+    let title: String
+    let kind: ClipKind
+    let source: String
+    let probability: Double
+    var id: UUID { clipID }
+}
+
 /// 一条已经过门控、可以展示的推荐。
 struct JevSuggestion: Identifiable, Equatable {
     let clipID: UUID
@@ -176,10 +186,31 @@ struct JevSuggestion: Identifiable, Equatable {
     let sensitivityConfidence: Double
     let targetApp: String
     let createdAt: Date
+    /// 其余候选，按概率降序。模型本来就返回整条分布，之前被丢掉了。
+    var alternatives: [JevAlternative] = []
     var id: UUID { clipID }
 
     /// 置信度分档，用于文案与是否自动弹出。
     var isHighConfidence: Bool { confidence >= 0.8 }
+}
+
+/// 浮窗里可选的一项：首选或备选，已经和本地条目配好对。
+/// 备选没有做过敏感度判定，`level` 由调用方按 `JevGating.fallbackLevel` 兜底。
+struct JevChoice: Identifiable, Equatable {
+    let clip: Clip
+    let level: MaskLevel
+    let probability: Double
+    let isTop: Bool
+    var id: UUID { clip.id }
+}
+
+/// 一次推断的三种终态。手动触发后必然落在其中之一：
+/// 「按下快捷键什么都没发生」是最难排查的失败，所以这里没有第四种「什么都没有」。
+enum JevOutcome: Equatable {
+    case running
+    case suggested(JevSuggestion)
+    /// 没有推荐或请求失败，附上给用户看的原因。
+    case declined(String)
 }
 
 /// 面向用户的中文错误，网络与解码失败都归一到这里。

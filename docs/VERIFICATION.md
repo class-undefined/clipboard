@@ -141,3 +141,97 @@ Jev 相关新增覆盖：
 | `adbf353` | 演示入口与 Xcode 27 验证记录（7 文件，+120/−4） |
 
 尚未合并到 `master`，也未创建 PR。
+
+### 自动推荐不触发的修复（2026-09-20）
+
+现象：编译安装后，设置里已开启 Jev 与「切换到输入框时自动推荐」，实际不产生任何推荐。
+
+定位：
+
+- 用应用自身的客户端代码与已保存的凭据直连 `https://api.typesafe.ai`：`GET /v1/models` 返回 `jev-latest` 与 `jev-preview`；`POST /v1/systemone` 返回 HTTP 200，`pick` 置信度 0.78，门控产出推荐。鉴权、协议、解码、门控四条链路都正常，问题在客户端触发侧。
+- `AppDelegate` 中 `FocusWatcher` 的生命周期只订阅了 `$jevEnabled` 与 `$jevAutoOnFocus` 的**变化**（`dropFirst()`），启动时没有同步一次。两个设置在下次启动前就已是 `true` 时，订阅的初值被丢弃，监听永远不启动，自动推荐整条链路静默失效；重启不会自愈，只有在同一次运行里手动拨动开关才会开始工作。
+
+修复：
+
+- 新增 `FocusTriggerCoordinator`（`FocusWatcher.swift`）：用 `CombineLatest` 订阅两个设置且不丢弃初值，订阅当下即按当前设置同步一次，之后跟随变化。`FocusWatching` 协议让替身可注入。
+- `AppDelegate` 移除 `syncFocusWatcher()` 与 `focusWatcherRunning`，改由协调器负责。
+- 补上界面缺口：`jevStatus` 原本只写不显示，「没有推荐」与「请求失败」在界面上完全一样。现在没有推荐卡片时，面板底栏显示状态（推断中 / 尚未配置 / 置信度低于阈值 / 响应解析失败等）；设置页常驻显示「最近一次推断」。未配置密钥时自动触发也写入状态，不再静默返回。
+
+验证：
+
+- `swift test`：98 项测试通过（新增 4 项 `FocusTriggerCoordinatorTests`）。`testStartsImmediatelyWhenSettingsWereAlreadyOnBeforeLaunch` 在重新加上 `dropFirst()` 后确实失败（`isRunning` 为 false、替身未被创建），确认测试钉住的正是这个回归。
+- `swift build -c release`：0 警告 0 错误。
+
+尚未验证：
+
+- 面板底栏状态文案与推荐卡片的实际观感。
+- 自动触发（切换输入框）的实测：依赖辅助功能权限，签名身份变更后需重新授权。
+
+### 鼠标 / 菜单栏触发（2026-09-20）
+
+Jev 原本只有 ⌃⌘J 一个入口，鼠标无法触发。右键菜单新增「✦ 让 Jev 推荐」/「✦ 让 Jev 重新推荐」（推断中显示为禁用态），仅在启用 Jev 时出现；已有推荐时仍保留「✦ Jev 推荐：<标题>」打开浮窗。
+
+用户明确要求的触发（快捷键、右键菜单、浮窗「重问」）统一走 `requestJevFromUser()`，不再受「有推荐时自动弹出浮窗」开关限制——关掉自动弹出时，手动触发否则会没有任何回话。失败或没有推荐时清掉该标记，避免下一次自动触发意外弹出浮窗。
+
+### 固定签名身份与重新安装（2026-09-20）
+
+`security find-identity -v -p codesigning` 此前为 0 个有效身份，`~/Library/Application Support/Cliplet/Signing/` 不存在，此前所有构建都是 ad-hoc。本轮执行 `scripts/setup-local-signing.sh` 建立固定身份 `class-undefined`（指纹 `16CA7F918F2452512BEC526ECFF8561349493198`，已写入 `identity.txt`），随后 `scripts/build-app.sh` 自动复用该身份签名。
+
+构建产物的 designated requirement：
+
+```
+identifier "com.cliplet.mac" and certificate leaf = H"16ca7f918f2452512bec526ecff8561349493198"
+```
+
+按证书而非 cdhash 判定，重新构建不会改变身份。应用以 hardened runtime（`flags=0x10000`）签名，`codesign --verify --deep --strict` 通过，DMG `hdiutil verify` 校验和 VALID。DMG 已挂载替换 `/Applications/Cliplet.app` 并启动，进程无崩溃报告。
+
+端到端实测（新装实例自身的网络日志，非探针）：
+
+```
+14:26:37  sent request, body S 6957        （经 127.0.0.1:7890 代理）
+14:26:37  received response, status 200
+14:26:37  task success {response_status=200, protocol="h2", response_bytes=1630}
+```
+
+即启动时的面板触发完成了真实推断请求并拿到 200，客户端到服务端的链路在安装后的应用里成立。
+
+尚未验证：
+
+- 辅助功能授权：签名身份由 ad-hoc 换为证书后 TCC 需重新授权，本机授权状态未确认；自动触发与直接粘贴依赖它。
+- 右键菜单项的实际点击效果。
+
+### 手动触发、菜单栏加载态与指针浮窗（2026-09-20）
+
+三项要求：手动触发必须有回话（哪怕「没有推荐」）、加载态体现在菜单栏图标并带转动动画、推荐在指针旁独立浮窗里而不是主面板或图标 popover。
+
+**触发一律有终态。** `JevOutcome` 收敛为 `running` / `suggested` / `declined(原因)` 三种，没有第四种「什么都没有」——按下快捷键却毫无反应是最难排查的失败。`requestSuggestion()` 的每条前置拒绝（未启用、已暂停、没有密钥、历史为空、候选全在排除列表）都写入 `jevStatus` 并发出 `didChangeJevState`，浮窗据此显示具体原因与「重问」按钮。
+
+**菜单栏加载态。** 新增 `StatusIcon`（替代原 `CopyFeedback`），成为菜单栏图标的唯一持有者。此前 `CopyFeedback` 自带一个 `NSImageView` 而 `AppDelegate.updateStatusIcon()` 又设 `button.image`，有推荐时会叠出两个图标；现在 `button.image = nil`，状态全部走子视图。三种外观由 `StatusIconState(loading:hasSuggestion:)` 决定，加载优先于推荐圆点。转动用 `symbol.addSymbolEffect(.rotate, options: .repeating)`，`RotateSymbolEffect` 的持续旋转要 macOS 15，最低系统是 macOS 14，旧系统上只换图标不转；「减少动态效果」打开时同样不转。
+
+**指针浮窗。** `SuggestionPopover`（图标下 popover）删除，改为 `SuggestionPanel`：`.borderless + .nonactivatingPanel` 的 `NSPanel`，落在指针右下方，右边或下边放不下就翻到左/上，最后钳进可视区域。内容为首选大卡片（掩码预览 + 敏感度说明）加「其他候选」列表，↑↓ 选择、↵ 粘贴、esc 收起，只在选择或 esc 时收起，不做定时消失。主面板的建议卡片与「切换到输入框时自动推荐」「有推荐时自动弹出浮窗」「浮窗停留 N 秒」三个设置一并移除，`FocusWatcher` 与 `JevTrigger` 随之删除——所有触发都是手动的。
+
+验证：
+
+- `swift test`：115 项测试通过。新增 `StatusIconStateTests`（3 项）与 `SuggestionPanelLayoutTests`（8 项，覆盖右下默认、向左翻、向上翻、四角钳位、矮屏、各状态高度、候选数封顶、固定宽度）；`JevStoreTests` 新增 `testEveryManualTriggerEndsInAReportedOutcome`（5 种拒绝各带原因）、`testEveryManualTriggerAnnouncesItselfOnDidChangeJevState`、`testRunningIsReportedWhileTheRequestIsInFlight` 等。
+- `swift build -c release`：0 警告 0 错误。
+- 菜单栏动画用一次性 AppKit 探针实测（探针已删除）：加 `.rotate` 时 0.25 秒间隔采 5 帧得 5 个不同位图，去掉效果做对照得 1 个，确认图标真的在转而不是静态换图。
+- 浮窗落点用 `--demo --demo-suggestion` 实跑打印：指针 (2520, 204)、浮窗 344×414、可视区 (0, 0, 2560, 1410)，落点 (2162, 218)。右侧 2534+344 超出 2550 故向左翻，下方 204−428 为负故向上翻，两轴都在边界内。
+- 浮窗内容以 `--snapshot` 留档检查：344×414 面板，标题栏「Jev 推荐 / 准备粘贴到 …·置信度 94%」、首选卡片、掩码代码预览、掩码说明、三条候选（11% / 6% / 3%）、底部按键提示，均按预期渲染。
+
+本轮修掉的一个实际缺陷：`resize()` 原本在窗口不可见时提前返回，导致首次弹出只设尺寸不设原点，浮窗会落在 (0,0)。现在无论可见与否都按锚点重算原点。同一次复查还去掉了屏幕查找里的 `NSScreen.main!` 强解包——`resize()` 现在在窗口隐藏时也会执行，而屏幕重配期间 `NSScreen.main` 可能为 nil。
+
+打包与安装：`scripts/build-dmg.sh` 端到端成功，DMG 校验和 VALID；挂载替换 `/Applications/Cliplet.app` 后 `codesign --verify --deep --strict` 通过。签名身份为固定证书而非 cdhash：
+
+```
+designated => identifier "com.cliplet.mac" and certificate leaf = H"16ca7f918f2452512bec526ecff8561349493198"
+flags=0x10000(runtime)
+```
+
+即重新构建不会改变身份。安装后的二进制实跑两次均无崩溃报告：`--demo --demo-suggestion --snapshot` 产出 344×414 的浮窗快照（与预期尺寸一致），常规启动进程存活。
+
+尚未验证：
+
+- 浮窗观感与键盘操作的实机手感（↑↓ 切换、↵ 粘贴、esc 收起、点击外部收起）。
+- 菜单栏图标转动动画的实际观感。
+- 直接粘贴的兜底路径：辅助功能未授权、原应用已退出、按键未松开三种情况下是否都给出可读提示。
+- 右键菜单项的实际点击效果。

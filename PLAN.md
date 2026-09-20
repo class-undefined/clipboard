@@ -362,3 +362,29 @@ AccessibilityPermission 统一检查 AXIsProcessTrusted 与 CGPreflightPostEvent
 ### 安全边界
 
 可逆加密保护的是「凭据不落明文盘」，不防御本机已提权的攻击者：密钥派生材料在同一台机器上可得，能够读取该文件的进程同样能读到派生所需信息。该边界已在代码注释与本文档中明确，不宣称提供超出此范围的安全保证。
+
+### 当前进展与剩余任务（2026-09-20）
+
+分支 `jev-suggestion` 已推送至 `origin`，领先 `master` 两个提交，尚未合并或开 PR。自动化与打包链路全部通过：`swift test` 94 项 0 失败，`scripts/build-dmg.sh` 端到端成功且 DMG 校验和 VALID。
+
+以下为尚未完成的部分，按「需要真实环境」与「工程收尾」分开，前者无法用单元测试替代。
+
+**A. 真实环境验证缺口**
+
+1. 真实 Jev 请求端到端：尚未用有效凭据连通 TypeSafe 服务。推断质量与 `429` / `529` 限流的实际表现均未实测，当前只有契约层单测。
+2. 焦点输入框文本采集：`AppContextReader` 与 `FocusWatcher` 代码路径完整，但本机 `AXIsProcessTrusted` 为 false，授权后的实际取值未验证。
+3. 「切换到输入框时自动推荐」的真实触发：`AXObserver` 已挂 `kAXFocusedUIElementChangedNotification` 与 `kAXFocusedWindowChangedNotification`，但去重与 8 秒节流在真实应用切换下的表现未实测。
+4. 推荐浮窗在多显示器与全屏应用下的锚点定位未测。
+
+**B. 分发**
+
+5. Developer ID 签名与公证：仍为 ad-hoc，跨设备分发未验证。属既有问题，非本次接入引入。
+
+**C. 已知技术债**
+
+6. `hdiutil` 弃用：macOS 27 起 `hdiutil create -volname -format` 打印弃用警告，建议改用 `diskutil image create from/blank`。实测该替代命令缺少 `zlib-level` 压缩级别参数（同源测试 12800 字节 vs `hdiutil` 12583 字节），且没有 `verify` 子命令，迁移会使脚本失去「校验通过后才删除旧构建」这一步。故本轮保留 `hdiutil`，待 Apple 补齐 `diskutil` 能力后再迁移。
+7. `SettingsView` 定义在 `ClipboardView.swift` 而非 `PreferencesWindow.swift`，功能正常（`PreferencesWindow.swift` 已接入），仅文件归属不合理。
+
+**D. 跨平台**
+
+8. Jev 未移植到 `tauri-ui`，该目录当前零 Jev 引用。符合「先 macOS，后续再移植」的既定决策；移植时掩码与凭据存储需重做，CryptoKit 与 CoreImage 均不可直接复用。

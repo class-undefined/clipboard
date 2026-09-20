@@ -33,7 +33,7 @@ Cliplet 的核心使用路径是：复制内容 → 自动保留 → 快捷键�
 | 应用形态 | 原生 macOS 菜单栏应用 | 直接接入剪切板、窗口层级与快捷键；首版专注 Mac |
 | UI | SwiftUI + AppKit | SwiftUI 描述卡片和状态；AppKit 管理 `NSPanel`、菜单栏和系统事件 |
 | 项目组织 | Swift Package Manager | 空目录即可构建与测试，无第三方依赖；通过脚本生成应用包 |
-| 平台 | 运行 macOS 14+，构建需要 Xcode 26+ SDK | Package 使用 Swift tools 5.9；Liquid Glass API 通过可用性分支兼容旧系统；实际开发环境为 macOS 26.4、Swift 6.3 |
+| 平台 | 运行 macOS 14+，构建需要 Xcode 26+ SDK | Package 使用 Swift tools 5.9；Liquid Glass API 通过 `#if compiler(>=6.2)` 编译期门控兼容旧工具链；实际开发环境为 Xcode 27.0、Swift 6.4、macOS 27 SDK |
 | 状态管理 | `@MainActor` + `ObservableObject` / `@Published` | UI 与交互状态集中管理，降低跨线程状态竞争 |
 | 剪切板监听 | 0.6 秒计时器比较 `changeCount` | 简单、无需辅助功能权限；轮询间隔内发生的多次复制可能只捕获最后一次 |
 | 持久化 | `Codable` JSON + 串行写入队列 | 便于实现、诊断与版本标记；二进制 Base64 有额外空间开销，规模由保留策略限制 |
@@ -330,3 +330,61 @@ AccessibilityPermission 统一检查 AXIsProcessTrusted 与 CGPreflightPostEvent
 ### class-undefined 本地自签名
 
 新增 setup-local-signing.sh：专用 RSA 3072 / SHA-256 代码签名证书，有效期 3650 天，digitalSignature + codeSigning，用于自用构建。钥匙串中原有同名证书为过期 TLS 证书，因此保留原证书并按新代码签名证书的指纹定位。私钥存入登录钥匙串，临时文件权限受 umask 077 保护并清理；用户级信任限定代码签名用途。build-app.sh 自动复用持久化指纹，不会每次生成新证书。首次签名身份迁移仍需辅助功能重新授权；后续权限持久性需要实际 TCC 验证。
+
+
+## 2026-09-20 Jev 智能推荐接入
+
+在原有剪切板历史之上接入 TypeSafe System One（`jev-latest` → `jev-1.13.0`），依据当前前台应用上下文推断用户最可能想粘贴的条目，并在菜单栏图标下与面板首槽同时给出推荐。
+
+### 决策与理由
+
+| 决策 | 方案 | 原因与代价 |
+| --- | --- | --- |
+| 展示位置 | 图标下浮窗 + 面板首槽推荐卡 | 两处共用一次推断结果，避免重复请求；面板首槽占用 ⌘1，其余快捷键顺延 |
+| 触发时机 | 手动快捷键 + 切换应用到输入状态 | 覆盖「主动找」与「被动提示」两条路径；自动触发受 8 秒最小间隔限制 |
+| 上下文深度 | 应用名 + Bundle ID + 窗口标题 + 焦点输入框文本 | 推断质量最高；焦点文本需要辅助功能权限，未授权时自动降级到前三项 |
+| 凭据存储 | AES-GCM 可逆加密写入 `~/.config/Cliplet/credentials.json` | 用户明确要求可逆存储以便回填设置界面；目录 0700、文件 0600 |
+| 图像内容 | 只发送元数据，不发送像素 | System One 仅接受文本输入；图像候选显式声明内容不可读，掩码在本地完成 |
+
+### 关键实现
+
+- `JevCandidates.swift` 把剪切板条目裁剪成候选集：条数上限收敛到接口支持范围，排除应用列表内的条目永不入选，超长文本在离开本机前截断，图像候选只带尺寸与类型，文件候选只带文件名与扩展名。
+- `JevClient.swift` 封装 `POST {base}/v1/systemone`，Bearer 鉴权，并把 401 / 422 / 429 / 529 映射为可重试与不可重试两类状态。
+- `JevDecision.swift` 实现置信度门控：`pick` 低于阈值、答案落在候选集之外、或模型显式返回 `uncertain` 时都不生成推荐，宁可没有推荐也不给错误推荐。
+- `JevMasking.swift` 按 `public` / `personal` / `credential` / `financial` 四级做部分掩码：文本保留首尾、链接保留主机隐藏路径与查询、文件名保留扩展名、图像分别用高斯模糊与像素化处理。敏感度答案缺失或取值未知时一律按需要掩码处理。
+- `JevCredentialStore.swift` 用 HKDF-SHA256 从硬件 UUID 与用户名派生密钥，密文绑定本机；文件被篡改或换机后解密失败会如实报告，而不是当成「未配置」静默返回空。
+- `SuggestionPopover.swift` 承载浮窗与推荐卡，掩码预览与实际粘贴内容分离，推荐卡展示的始终是掩码结果。
+
+### 可复现的界面检查
+
+真实推荐需要联网与有效凭据，设计评审时无法复现。新增 `--demo --demo-suggestion` 参数在本地塞入一条假推荐（置信度 0.87、`personal` 敏感度、目标应用 Xcode），该入口不写 `lastJevFingerprint`，也不被任何真实请求路径读取。
+
+### 安全边界
+
+可逆加密保护的是「凭据不落明文盘」，不防御本机已提权的攻击者：密钥派生材料在同一台机器上可得，能够读取该文件的进程同样能读到派生所需信息。该边界已在代码注释与本文档中明确，不宣称提供超出此范围的安全保证。
+
+### 当前进展与剩余任务（2026-09-20）
+
+分支 `jev-suggestion` 已推送至 `origin`，领先 `master` 两个提交，尚未合并或开 PR。自动化与打包链路全部通过：`swift test` 94 项 0 失败，`scripts/build-dmg.sh` 端到端成功且 DMG 校验和 VALID。
+
+以下为尚未完成的部分，按「需要真实环境」与「工程收尾」分开，前者无法用单元测试替代。
+
+**A. 真实环境验证缺口**
+
+1. 真实 Jev 请求端到端：尚未用有效凭据连通 TypeSafe 服务。推断质量与 `429` / `529` 限流的实际表现均未实测，当前只有契约层单测。
+2. 焦点输入框文本采集：`AppContextReader` 与 `FocusWatcher` 代码路径完整，但本机 `AXIsProcessTrusted` 为 false，授权后的实际取值未验证。
+3. 「切换到输入框时自动推荐」的真实触发：`AXObserver` 已挂 `kAXFocusedUIElementChangedNotification` 与 `kAXFocusedWindowChangedNotification`，但去重与 8 秒节流在真实应用切换下的表现未实测。
+4. 推荐浮窗在多显示器与全屏应用下的锚点定位未测。
+
+**B. 分发**
+
+5. Developer ID 签名与公证：仍为 ad-hoc，跨设备分发未验证。属既有问题，非本次接入引入。
+
+**C. 已知技术债**
+
+6. `hdiutil` 弃用：macOS 27 起 `hdiutil create -volname -format` 打印弃用警告，建议改用 `diskutil image create from/blank`。实测该替代命令缺少 `zlib-level` 压缩级别参数（同源测试 12800 字节 vs `hdiutil` 12583 字节），且没有 `verify` 子命令，迁移会使脚本失去「校验通过后才删除旧构建」这一步。故本轮保留 `hdiutil`，待 Apple 补齐 `diskutil` 能力后再迁移。
+7. `SettingsView` 定义在 `ClipboardView.swift` 而非 `PreferencesWindow.swift`，功能正常（`PreferencesWindow.swift` 已接入），仅文件归属不合理。
+
+**D. 跨平台**
+
+8. Jev 未移植到 `tauri-ui`，该目录当前零 Jev 引用。符合「先 macOS，后续再移植」的既定决策；移植时掩码与凭据存储需重做，CryptoKit 与 CoreImage 均不可直接复用。

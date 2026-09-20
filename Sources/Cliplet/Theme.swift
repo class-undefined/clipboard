@@ -80,11 +80,7 @@ struct PanelMaterial: NSViewRepresentable {
 struct GlassControls<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 12) { content }
-        } else {
-            content
-        }
+        GlassContainerCompat(spacing: 12) { content }
     }
 }
 
@@ -101,11 +97,8 @@ struct GlassControlSurface: ViewModifier {
         } else if reduceTransparency {
             content.background(Theme.card, in: RoundedRectangle(cornerRadius: cornerRadius))
                 .overlay(RoundedRectangle(cornerRadius: cornerRadius).strokeBorder(Theme.separator, lineWidth: 0.5))
-        } else if #available(macOS 26.0, *) {
-            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius))
         } else {
-            content.background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
-                .overlay(RoundedRectangle(cornerRadius: cornerRadius).strokeBorder(Theme.separator, lineWidth: 0.5))
+            content.glassSurface(in: RoundedRectangle(cornerRadius: cornerRadius))
         }
     }
 }

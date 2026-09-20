@@ -91,13 +91,23 @@ private struct PreferencesGlassSwitch: View {
         if reduceTransparency || demoReducedEffects {
             Capsule().fill(Theme.card)
                 .overlay(Capsule().strokeBorder(Theme.separator, lineWidth: 0.5))
-        } else if #available(macOS 26.0, *) {
-            Capsule().fill(.clear).glassEffect(.regular.interactive(), in: Capsule())
         } else {
-            Capsule().fill(.regularMaterial)
-                .overlay(Capsule().strokeBorder(.white.opacity(0.55), lineWidth: 0.5))
-                .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
+            #if compiler(>=6.2)
+            if #available(macOS 26.0, *) {
+                Capsule().fill(.clear).glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                thumbMaterial
+            }
+            #else
+            thumbMaterial
+            #endif
         }
+    }
+
+    private var thumbMaterial: some View {
+        Capsule().fill(.regularMaterial)
+            .overlay(Capsule().strokeBorder(.white.opacity(0.55), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.10), radius: 3, y: 1)
     }
 
     private func tab(_ title: String, icon: String, value: Bool) -> some View {

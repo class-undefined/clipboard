@@ -140,21 +140,39 @@ struct ClipboardView: View {
     }
     private var cards: some View {
         GeometryReader { geometry in
-        let list = store.filtered
+        let list = store.cardStripClips
+        let showsSuggestion = store.hasSuggestionSlot
         let height = min(PanelLayout.cardHeight, max(150, geometry.size.height - 30))
         let range = CardRenderWindow.range(offset: scrollFeedback.offset,
-            viewport: max(0, geometry.size.width - 2 * (PanelLayout.inset - 2)), count: list.count)
+            viewport: max(0, geometry.size.width - 2 * (PanelLayout.inset - 2)), count: list.count + (showsSuggestion ? 1 : 0))
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: CardRenderWindow.spacing) {
+                    if showsSuggestion, let suggestion = store.suggestion, let suggested = store.suggestionClip {
+                        WindowedCardSlot(active: range.contains(0), height: height) {
+                            SuggestionCard(suggestion: suggestion, clip: suggested,
+                                           selected: store.suggestionFocused, height: height,
+                                           use: { useClip(suggested, false) },
+                                           dismiss: { store.dismissSuggestion() })
+                                .padding(.horizontal, 2)
+                                .onTapGesture(count: 2) { useClip(suggested, false) }
+                                .onTapGesture { store.suggestionFocused = true; searchFocused = false }
+                                .onHover { if $0 { selectHovered(suggestionSlot: true) } }
+                                .onContinuousHover { phase in
+                                    if case .active = phase { selectHovered(suggestionSlot: true) }
+                                }
+                        }.id(ClipboardStore.suggestionSlotID)
+                    }
                     ForEach(Array(list.enumerated()), id: \.element.id) { index, clip in
-                        WindowedCardSlot(active: range.contains(index), height: height) {
-                            ClipCard(clip: clip, index: index, selected: store.selected?.id == clip.id,
+                        let stripIndex = index + (showsSuggestion ? 1 : 0)
+                        WindowedCardSlot(active: range.contains(stripIndex), height: height) {
+                            ClipCard(clip: clip, shortcutNumber: store.shortcutNumber(forStripIndex: stripIndex),
+                                     selected: store.highlightedClipID == clip.id,
                                      height: height,
                                      pin: { store.pin(clip) })
                                 .padding(.horizontal, 2)
                                 .onTapGesture(count: 2) { useClip(clip, false) }
-                                .onTapGesture { store.selectedID = clip.id; searchFocused = false }
+                                .onTapGesture { store.suggestionFocused = false; store.selectedID = clip.id; searchFocused = false }
                                 .onHover { if $0 { selectHovered(clip.id) } }
                                 .onContinuousHover { phase in
                                     if case .active = phase { selectHovered(clip.id) }
@@ -180,31 +198,42 @@ struct ClipboardView: View {
             .overlay(alignment: .bottom) { CardScrollIndicator(feedback: scrollFeedback).frame(height: 12) }
             .padding(.horizontal, PanelLayout.inset - 2)
             .onChange(of: store.scrollToStartRequest) { _, _ in
-                if let id = store.filtered.first?.id { proxy.scrollTo(id, anchor: .leading) }
+                if let id = leadingSlotID { proxy.scrollTo(id, anchor: .leading) }
             }
             .onChange(of: store.selectionScrollRequest) { _, _ in
-                if let id = store.selectedID {
+                if let id = store.focusedSlotID {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { proxy.scrollTo(id) }
                 }
             }
             .onChange(of: store.query) { _, _ in
-                if let id = store.filtered.first?.id { proxy.scrollTo(id, anchor: .leading) }
+                if let id = leadingSlotID { proxy.scrollTo(id, anchor: .leading) }
             }
             .onChange(of: store.selection) { _, _ in
-                if let id = store.filtered.first?.id { proxy.scrollTo(id, anchor: .leading) }
+                if let id = leadingSlotID { proxy.scrollTo(id, anchor: .leading) }
             }
             .onChange(of: store.kindFilter) { _, _ in
-                if let id = store.filtered.first?.id { proxy.scrollTo(id, anchor: .leading) }
+                if let id = leadingSlotID { proxy.scrollTo(id, anchor: .leading) }
             }
         }
         }
+    }
+    /// 卡片带最前面的槽位，用于把视图滚回起点。
+    private var leadingSlotID: UUID? {
+        store.hasSuggestionSlot ? ClipboardStore.suggestionSlotID : store.cardStripClips.first?.id
     }
     private func selectHovered(_ id: UUID) {
         let location = NSEvent.mouseLocation
         // Scrolling under a stationary pointer must not steal keyboard selection.
         guard location != lastHoverLocation else { return }
         lastHoverLocation = location
+        store.suggestionFocused = false
         store.selectedID = id
+    }
+    private func selectHovered(suggestionSlot: Bool) {
+        let location = NSEvent.mouseLocation
+        guard location != lastHoverLocation else { return }
+        lastHoverLocation = location
+        store.suggestionFocused = suggestionSlot
     }
     private var emptyState: some View {
         HStack(spacing: 34) {
@@ -266,6 +295,7 @@ struct ClipboardView: View {
             .overlay(alignment: .top) { Divider().padding(.horizontal, PanelLayout.inset) }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: store.toast)
     }
+
     private var boardSheet: some View {
         VStack(alignment: .leading, spacing: 20) {
             Label("给灵感一个位置", systemImage: "folder.badge.plus").font(.title2.weight(.semibold))
@@ -286,7 +316,8 @@ struct ClipboardView: View {
 
 struct ClipCard: View {
     let clip: Clip
-    let index: Int
+    /// 底部显示的 ⌘n 序号；推荐槽位占位后由 `shortcutNumber(forStripIndex:)` 给出。
+    let shortcutNumber: Int?
     let selected: Bool
     var height: CGFloat = PanelLayout.cardHeight
     var pin: () -> Void
@@ -323,8 +354,8 @@ struct ClipCard: View {
                 Spacer()
                 if clip.kind == .text || clip.kind == .code { Text("\(clip.text.count) 字符") }
                 else { Text(clip.kind == .file ? "\(clip.fileCount) 个文件" : clip.kind.label) }
-                if index < 9 {
-                    Text("⌘\(index + 1)").font(.system(size: 10, weight: .medium)).padding(.leading, 6)
+                if let shortcutNumber {
+                    Text("⌘\(shortcutNumber)").font(.system(size: 10, weight: .medium)).padding(.leading, 6)
                 }
             }.font(.system(size: 10)).foregroundStyle(Theme.muted).padding(.horizontal, 14).frame(height: 34)
         }
@@ -456,6 +487,8 @@ struct SettingsView: View {
     @State private var confirmClear = false
     @State private var loginEnabled = SMAppService.mainApp.status == .enabled
     @State private var loginError: String?
+    @State private var apiKeyDraft = ""
+    @State private var connectionResult: String?
     @ObservedObject private var permission = AccessibilityPermission.shared
     private var accessibilityGranted: Bool { permission.isGranted }
     var body: some View {
@@ -522,6 +555,12 @@ struct SettingsView: View {
                     Text("仅本地保存，列表分页加载，完整内容按需读取。永不清理时历史会持续占用磁盘。单次超过 20 MB 的内容不记录；跳过带有敏感标记的内容。").font(.caption).foregroundStyle(.secondary)
                     Button("清空未收藏的历史…", role: .destructive) { confirmClear = true }
                 }
+                Section("Jev 智能推荐") {
+                    Toggle("启用 Jev 推荐", isOn: $store.jevEnabled)
+                    Text("Jev 是 TypeSafe 的 System One 模型。开启后，Cliplet 会把当前应用上下文和最近的剪切板条目摘要发送给它，由它推断你接下来最可能粘贴哪一条；关闭时不会发出任何请求。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if store.jevEnabled { jevSettings }
+                }
             }.formStyle(.grouped)
             HStack {
                 Text("让每一次复制，都有迹可循。").font(.caption).foregroundStyle(.tertiary)
@@ -534,5 +573,71 @@ struct SettingsView: View {
             Button("取消", role: .cancel) {}
             Button("清空", role: .destructive) { store.clearHistory() }
         } message: { Text("收藏和分组中的内容会保留，其余历史将被永久删除。") }
+    }
+    @ViewBuilder private var jevSettings: some View {
+        Picker("供应商", selection: $store.jevProvider) {
+            ForEach(JevProvider.allCases) { provider in Text(provider.label).tag(provider) }
+        }
+        Text(store.jevProvider.detail).font(.caption).foregroundStyle(.secondary)
+        if store.jevProvider == .custom {
+            TextField("服务地址", text: $store.jevBaseURL, prompt: Text("https://your-gateway"))
+                .textFieldStyle(.roundedBorder)
+        }
+        HStack(spacing: 8) {
+            SecureField("API Key", text: $apiKeyDraft,
+                        prompt: Text(store.hasJevAPIKey ? "已加密保存 · 输入可替换" : "sk-…"))
+                .textFieldStyle(.roundedBorder)
+            Button("保存") {
+                if store.saveJevAPIKey(apiKeyDraft) { apiKeyDraft = ""; connectionResult = "已保存到 ~/.config/Cliplet（AES-GCM，绑定本机）" }
+            }.disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if store.hasJevAPIKey {
+                Button("清除") { store.saveJevAPIKey(""); connectionResult = "已清除密钥" }
+            }
+        }
+        if let error = store.jevKeyError { Text(error).font(.caption).foregroundStyle(.orange) }
+        HStack(spacing: 8) {
+            TextField("模型", text: $store.jevModel, prompt: Text(JevClient.Configuration.defaultModel))
+                .textFieldStyle(.roundedBorder).frame(width: 150)
+            Button(store.jevRunning ? "测试中…" : "测试连接") {
+                Task { connectionResult = await store.testJevConnection() }
+            }.disabled(store.jevRunning)
+            if let connectionResult {
+                Text(connectionResult).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }
+        }
+        HStack(alignment: .center) {
+            Text("手动触发键")
+            Spacer()
+            ShortcutRecorder(shortcut: $store.jevTriggerHotKey).frame(width: 132, height: 28)
+        }.frame(height: 32)
+        Toggle("切换到输入框时自动推荐", isOn: $store.jevAutoOnFocus)
+        Text("需要辅助功能权限；仅在切到可输入控件时触发，并做去重与节流（最快 \(Int(ClipboardStore.jevMinimumInterval)) 秒一次）。")
+            .font(.caption).foregroundStyle(.secondary)
+        Toggle("把窗口标题与焦点输入框文本一起发送", isOn: $store.jevIncludeFocusDetail)
+        Text(store.jevIncludeFocusDetail
+             ? "会额外发送窗口标题和输入框附近的文本，推断更准，但发送的内容也更多。输入框中的内容按密码框规则跳过。"
+             : "只发送应用名与 Bundle ID。开启后可提升准确率，但会发送更多上下文。")
+            .font(.caption).foregroundStyle(.secondary)
+        HStack {
+            Text("置信度门槛 \(store.jevThreshold, specifier: "%.2f")")
+            Slider(value: $store.jevThreshold, in: 0.3...0.95, step: 0.05).frame(width: 160)
+            Spacer()
+            Text("候选条数 \(store.jevCandidateLimit)").monospacedDigit()
+            Stepper("", value: $store.jevCandidateLimit,
+                    in: JevRequestBuilder.candidateLimitRange).labelsHidden()
+        }
+        Text("低于门槛时不打扰你。候选越多越准，请求也越大。").font(.caption).foregroundStyle(.secondary)
+        Toggle("有推荐时自动弹出浮窗", isOn: $store.jevAutoPopover)
+        HStack {
+            Text("浮窗停留 \(store.jevPopoverSeconds) 秒")
+            Slider(value: Binding(get: { Double(store.jevPopoverSeconds) },
+                                  set: { store.jevPopoverSeconds = Int($0) }), in: 3...60, step: 1).frame(width: 160)
+            Spacer()
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            Label("隐私说明", systemImage: "exclamationmark.shield").font(.caption.weight(.semibold))
+            Text("开启 Jev 后，剪切板内容会离开本机：条目摘要、应用名（可选窗口标题与输入框文本）会发送到你配置的服务地址。密码、令牌等敏感串在发送前会被掩码；被判定为敏感的内容在界面上也只显示掩码，粘贴时仍是原文。推荐结果由第三方模型给出，请自行确认。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
     }
 }

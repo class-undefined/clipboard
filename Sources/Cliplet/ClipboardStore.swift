@@ -37,6 +37,56 @@ final class ClipboardStore: ObservableObject {
             cleanupExpired()
         }
     }
+
+    // MARK: - Jev 智能推荐
+
+    /// 推荐卡片的固定槽位 id。与真实条目 id 分开，避免 ScrollView 里出现重复标识。
+    static let suggestionSlotID = UUID(uuidString: "C11F7E70-0000-4000-A000-000000000001")!
+
+    @Published var jevEnabled = false {
+        didSet { persist(jevEnabled, "jevEnabled"); if !jevEnabled { clearSuggestion() } }
+    }
+    @Published var jevProvider: JevProvider = .official {
+        didSet { persist(jevProvider.rawValue, "jevProvider") }
+    }
+    @Published var jevBaseURL = JevClient.Configuration.officialBaseURL {
+        didSet { persist(jevBaseURL, "jevBaseURL") }
+    }
+    @Published var jevModel = JevClient.Configuration.defaultModel {
+        didSet { persist(jevModel, "jevModel") }
+    }
+    @Published var jevCandidateLimit = JevRequestBuilder.defaultCandidateLimit {
+        didSet { persist(jevCandidateLimit, "jevCandidateLimit") }
+    }
+    @Published var jevThreshold = 0.6 {
+        didSet { persist(jevThreshold, "jevThreshold") }
+    }
+    @Published var jevAutoPopover = true {
+        didSet { persist(jevAutoPopover, "jevAutoPopover") }
+    }
+    @Published var jevPopoverSeconds = 10 {
+        didSet { persist(jevPopoverSeconds, "jevPopoverSeconds") }
+    }
+    @Published var jevAutoOnFocus = false {
+        didSet { persist(jevAutoOnFocus, "jevAutoOnFocus") }
+    }
+    @Published var jevIncludeFocusDetail = false {
+        didSet { persist(jevIncludeFocusDetail, "jevIncludeFocusDetail") }
+    }
+    @Published var jevTriggerHotKey: HotKeyShortcut = .jevDefault {
+        didSet { persist(try? JSONEncoder().encode(jevTriggerHotKey), "jevTriggerHotKey") }
+    }
+    /// API Key 只留在内存与加密文件里，不进 UserDefaults。
+    /// 以下状态统一由 `ClipboardStore+Jev.swift` 维护。
+    var jevAPIKey = ""
+    @Published var hasJevAPIKey = false
+    @Published var jevKeyError: String?
+    @Published var jevStatus: String?
+    @Published var jevRunning = false
+    @Published var suggestion: JevSuggestion?
+    /// 推荐条目在历史里的摘要，卡片与浮窗都只用这份轻量副本。
+    @Published var suggestionClip: Clip?
+    @Published var suggestionFocused = false
     static let pageSize = 40
     @Published private(set) var totalCount = 0
     @Published private(set) var pageOffset = 0
@@ -52,6 +102,19 @@ final class ClipboardStore: ObservableObject {
     private var database: HistoryDatabase?
     private var toastTask: Task<Void, Never>?
     private var canSave = true
+    lazy var credentialStore = JevCredentialStore()
+    var suggestionTask: Task<Void, Never>?
+    var lastJevRequestAt: Date?
+    var lastJevFingerprint: String?
+
+    func persist(_ value: Any?, _ key: String) {
+        retentionDefaults.set(value, forKey: key)
+    }
+
+    /// 排除列表同时用于记录与发送：排除的应用既不记录，也不会进入 Jev 候选。
+    var excludedBundleIDs: Set<String> {
+        Set(excludedApps.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init))
+    }
 
     private static func loadHotKey() -> HotKeyShortcut {
         guard let data = UserDefaults.standard.data(forKey: "hotKey"),
@@ -63,6 +126,27 @@ final class ClipboardStore: ObservableObject {
         self.demo = demo
         retentionDefaults = defaults
         retention = HistoryRetention(rawValue: defaults.string(forKey: "historyRetention") ?? "") ?? .month
+        jevEnabled = defaults.bool(forKey: "jevEnabled")
+        jevProvider = JevProvider(rawValue: defaults.string(forKey: "jevProvider") ?? "") ?? .official
+        jevBaseURL = defaults.string(forKey: "jevBaseURL") ?? JevClient.Configuration.officialBaseURL
+        jevModel = defaults.string(forKey: "jevModel") ?? JevClient.Configuration.defaultModel
+        jevAutoOnFocus = defaults.bool(forKey: "jevAutoOnFocus")
+        jevIncludeFocusDetail = defaults.bool(forKey: "jevIncludeFocusDetail")
+        if let data = defaults.data(forKey: "jevTriggerHotKey"),
+           let value = try? JSONDecoder().decode(HotKeyShortcut.self, from: data) { jevTriggerHotKey = value }
+        // 有默认值的项要先判断键是否存在，否则读到的 0 / false 会覆盖默认值。
+        if defaults.object(forKey: "jevCandidateLimit") != nil {
+            jevCandidateLimit = defaults.integer(forKey: "jevCandidateLimit")
+        }
+        if defaults.object(forKey: "jevThreshold") != nil {
+            jevThreshold = defaults.double(forKey: "jevThreshold")
+        }
+        if defaults.object(forKey: "jevAutoPopover") != nil {
+            jevAutoPopover = defaults.bool(forKey: "jevAutoPopover")
+        }
+        if defaults.object(forKey: "jevPopoverSeconds") != nil {
+            jevPopoverSeconds = defaults.integer(forKey: "jevPopoverSeconds")
+        }
         self.archiveURL = archiveURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Cliplet/history.json")
         monitoredPasteboard = pasteboard
@@ -79,12 +163,14 @@ final class ClipboardStore: ObservableObject {
                 Task { @MainActor in self?.capture() }
             }
         }
+        loadJevCredential()
     }
 
     deinit {
         timer?.invalidate()
         cleanupTimer?.invalidate()
         toastTask?.cancel()
+        suggestionTask?.cancel()
     }
 
     var filtered: [Clip] {
@@ -102,8 +188,7 @@ final class ClipboardStore: ObservableObject {
         lastChange = pb.changeCount
         guard !paused else { return }
         let app = NSWorkspace.shared.frontmostApplication
-        let excluded = excludedApps.split(whereSeparator: { $0.isWhitespace || $0 == "," }).map(String.init)
-        guard !excluded.contains(app?.bundleIdentifier ?? "") else { return }
+        guard !excludedBundleIDs.contains(app?.bundleIdentifier ?? "") else { return }
         guard let clip = ClipboardReader.read(pb, source: app?.localizedName ?? "其他应用", bundleID: app?.bundleIdentifier) else { return }
         insert(clip)
         didCopy.send()
@@ -251,6 +336,21 @@ final class ClipboardStore: ObservableObject {
     }
     func step(_ delta: Int) {
         let list = filtered
+        // 推荐槽位在卡片带最前面，方向键要能进得去也出得来。
+        if hasSuggestionSlot {
+            if suggestionFocused {
+                guard delta > 0 else { return }
+                suggestionFocused = false
+                selectedID = list.first?.id
+                selectionScrollRequest &+= 1
+                return
+            }
+            if delta < 0, selectedID == list.first?.id {
+                suggestionFocused = true
+                selectionScrollRequest &+= 1
+                return
+            }
+        }
         if !demo, delta > 0, selectedID == list.last?.id, hasNextPage { nextPage(); return }
         if !demo, delta < 0, selectedID == list.first?.id, hasPreviousPage {
             previousPage(); selectedID = clips.last?.id; selectionScrollRequest &+= 1; return
@@ -314,6 +414,12 @@ final class ClipboardStore: ObservableObject {
         refreshPage()
         selectedID = clips.first?.id
         selectionScrollRequest &+= 1
+    }
+    /// Jev 候选来源：最近条目，不受面板当前筛选影响。
+    func recentSummaries(limit: Int) -> [Clip] {
+        guard let database else { return [] }
+        return (try? database.page(query: "", selection: "history", kind: nil,
+                                   offset: 0, limit: limit))?.clips ?? []
     }
     func fullClip(_ clip: Clip) -> Clip? {
         guard clip.isSummary == true else { return clip }

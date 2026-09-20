@@ -26,13 +26,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panel: ClipboardPanel!
     private var preferences: PreferencesWindowController?
     private var statusItem: NSStatusItem!
-    private var shortcut: EventHotKeyRef?
-    private var registeredHotKey: HotKeyShortcut?
-    private var shortcutSequence: UInt32 = 0
-    private var shortcutObserver: AnyCancellable?
+    private var panelHotKey: GlobalHotKey?
+    private var panelHotKeyShortcut: HotKeyShortcut?
+    private var jevHotKey: GlobalHotKey?
+    private var jevHotKeyShortcut: HotKeyShortcut?
+    private var observers: [AnyCancellable] = []
     private var ignoreHotKeyUntil = Date.distantPast
-    private var eventHandler: EventHandlerRef?
     private var keyMonitor: Any?
+    private var focusWatcher: FocusWatcher?
+    private var focusWatcherRunning = false
+    private var suggestionPopover: SuggestionPopoverController?
     private var previousApp: NSRunningApplication?
     private var pasteTask: Task<Void, Never>?
     private var copyFeedback: CopyFeedback?
@@ -60,14 +63,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.use(clip, plain: plain)
         }, dismiss: { [weak self] in self?.hide() }, openSettings: { [weak self] in self?.showSettings() })
             .environment(\.demoReducedEffects, store.demo && CommandLine.arguments.contains("--demo-reduced-effects")))
-        setupShortcut()
+        setupHotKeys()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.panel.isKeyWindow, self.panel.attachedSheet == nil else { return event }
             if event.keyCode == 53 { self.hide(); return nil }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if flags.contains(.command), let char = event.charactersIgnoringModifiers,
-               let number = Int(char), (1...9).contains(number), self.store.filtered.count >= number {
-                self.use(self.store.filtered[number - 1], plain: flags.contains(.shift))
+               let number = Int(char), (1...9).contains(number), let clip = self.store.numberedClip(number) {
+                self.use(clip, plain: flags.contains(.shift))
                 return nil
             }
             if flags.contains(.command), event.charactersIgnoringModifiers == "f" {
@@ -75,8 +78,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return nil
             }
             let editing = (self.panel.firstResponder as? NSTextView)?.isFieldEditor == true
-            if event.keyCode == 36, let selected = self.store.selected {
-                self.use(selected, plain: flags.contains(.shift)); return nil
+            if event.keyCode == 36, let active = self.store.activeClip {
+                self.use(active, plain: flags.contains(.shift)); return nil
             }
             if !editing {
                 if event.keyCode == 123 { self.store.step(-1); return nil }
@@ -135,6 +138,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func statusClicked() {
         if NSApp.currentEvent?.type == .rightMouseUp {
             let menu = NSMenu()
+            if let suggestion = store.suggestion {
+                let item = menu.addItem(withTitle: "✦ Jev 推荐：\(suggestion.title)", action: #selector(showSuggestionFromMenu), keyEquivalent: "")
+                item.target = self
+                menu.addItem(.separator())
+            }
             let open = menu.addItem(withTitle: "打开 Cliplet     \(store.hotKey.display)", action: #selector(toggle), keyEquivalent: "")
             open.target = self
             let pause = menu.addItem(withTitle: store.paused ? "继续记录" : "暂停记录", action: #selector(togglePause), keyEquivalent: "")
@@ -179,7 +187,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let animate = !reduceWindowMotion && takeFocus
         if !wasVisible { panel.alphaValue = animate ? 0 : 1 }
         if takeFocus { panel.makeKeyAndOrderFront(nil) } else { panel.orderFront(nil) }
+        suggestionPopover?.close()
         store.selectedID = store.filtered.first?.id
+        store.suggestionFocused = store.hasSuggestionSlot
+        if store.jevEnabled && !store.demo {
+            let target = previousApp
+            store.requestSuggestion(trigger: .panelOpen, target: target)
+        }
         NSAnimationContext.runAnimationGroup { context in
             context.duration = animate ? 0.18 : 0
             panel.animator().alphaValue = 1
@@ -262,53 +276,121 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.show()
         }
     }
-    private func setupShortcut() {
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let pointer = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, context in
-            guard let context else { return OSStatus(eventNotHandledErr) }
-            let delegate = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
-            Task { @MainActor in
-                guard Date() >= delegate.ignoreHotKeyUntil else { return }
-                delegate.toggle()
-            }
-            return noErr
-        }, 1, &spec, pointer, &eventHandler)
-        applyShortcut(store.hotKey)
-        shortcutObserver = store.$hotKey.dropFirst().sink { [weak self] value in
-            self?.applyShortcut(value)
-        }
+    private func setupHotKeys() {
+        applyPanelHotKey(store.hotKey, initial: true)
+        applyJevHotKey(store.jevTriggerHotKey, initial: true)
+        store.$hotKey.dropFirst().sink { [weak self] in self?.applyPanelHotKey($0, initial: false) }.store(in: &observers)
+        store.$jevTriggerHotKey.dropFirst().sink { [weak self] in self?.applyJevHotKey($0, initial: false) }.store(in: &observers)
+        store.$jevEnabled.dropFirst().sink { [weak self] _ in self?.syncFocusWatcher() }.store(in: &observers)
+        store.$jevAutoOnFocus.dropFirst().sink { [weak self] _ in self?.syncFocusWatcher() }.store(in: &observers)
+        store.$suggestion.dropFirst().sink { [weak self] _ in self?.suggestionChanged() }.store(in: &observers)
     }
-    private func applyShortcut(_ value: HotKeyShortcut) {
-        guard value != registeredHotKey else { return }
-        shortcutSequence &+= 1
-        var candidate: EventHotKeyRef?
-        var carbonModifiers: UInt32 = 0
-        if value.modifiers & HotKeyShortcut.command != 0 { carbonModifiers |= UInt32(cmdKey) }
-        if value.modifiers & HotKeyShortcut.option != 0 { carbonModifiers |= UInt32(optionKey) }
-        if value.modifiers & HotKeyShortcut.control != 0 { carbonModifiers |= UInt32(controlKey) }
-        if value.modifiers & HotKeyShortcut.shift != 0 { carbonModifiers |= UInt32(shiftKey) }
-        let result = RegisterEventHotKey(value.keyCode, carbonModifiers,
-                                         EventHotKeyID(signature: 0x434C5054, id: shortcutSequence),
-                                         GetApplicationEventTarget(), 0, &candidate)
-        guard result == noErr, let candidate else {
+    private func applyPanelHotKey(_ value: HotKeyShortcut, initial: Bool) {
+        guard value != panelHotKeyShortcut else { return }
+        guard let hotKey = HotKeyCenter.shared.register(value, onTrigger: { [weak self] in
+            guard let self, Date() >= self.ignoreHotKeyUntil else { return }
+            self.toggle()
+        }) else {
             let message = "快捷键 \(value.display) 已被其他应用占用"
             store.shortcutError = message
-            store.notify(message)
-            if let registeredHotKey { store.hotKey = registeredHotKey }
+            if !initial { store.notify(message) }
+            if let previous = panelHotKeyShortcut { store.hotKey = previous }
             return
         }
-        if let shortcut { UnregisterEventHotKey(shortcut) }
-        shortcut = candidate
-        registeredHotKey = value
+        if let panelHotKey { HotKeyCenter.shared.unregister(panelHotKey) }
+        panelHotKey = hotKey
+        panelHotKeyShortcut = value
         ignoreHotKeyUntil = Date().addingTimeInterval(0.35)
         store.shortcutError = nil
     }
+    private func applyJevHotKey(_ value: HotKeyShortcut, initial: Bool) {
+        guard value != jevHotKeyShortcut else { return }
+        guard let hotKey = HotKeyCenter.shared.register(value, onTrigger: { [weak self] in
+            self?.store.requestSuggestion(trigger: .manual)
+        }) else {
+            store.notify("快捷键 \(value.display) 已被其他应用占用，Jev 手动触发未生效")
+            if let previous = jevHotKeyShortcut { store.jevTriggerHotKey = previous }
+            return
+        }
+        if let jevHotKey { HotKeyCenter.shared.unregister(jevHotKey) }
+        jevHotKey = hotKey
+        jevHotKeyShortcut = value
+    }
+
+    // MARK: - Jev
+
+    private func syncFocusWatcher() {
+        let wanted = store.jevEnabled && store.jevAutoOnFocus
+        guard wanted != focusWatcherRunning else { return }
+        focusWatcherRunning = wanted
+        guard wanted else { focusWatcher?.stop(); return }
+        let watcher = focusWatcher ?? FocusWatcher()
+        watcher.onEnteredInput = { [weak self] app in
+            self?.store.requestSuggestion(trigger: .focus, target: app)
+        }
+        focusWatcher = watcher
+        watcher.start()
+    }
+    private func suggestionChanged() {
+        updateStatusIcon()
+        guard store.suggestion != nil, store.jevEnabled else { return }
+        // 面板开着就把推荐作为首张卡片选中，不开浮窗，避免两处同时抢注意力。
+        guard !panel.isVisible else {
+            store.suggestionFocused = true
+            return
+        }
+        guard store.jevAutoPopover else { return }
+        showSuggestionPopover()
+    }
+    private func showSuggestionPopover() {
+        guard let button = statusItem.button, store.suggestion != nil else { return }
+        let controller = suggestionPopover ?? SuggestionPopoverController(store: store)
+        controller.onPaste = { [weak self] clip in
+            guard let self else { return }
+            // 浮窗是 transient 的，不会激活 Cliplet，当前最前应用就是目标应用。
+            let active = NSWorkspace.shared.frontmostApplication
+            if active?.processIdentifier != ProcessInfo.processInfo.processIdentifier { self.previousApp = active }
+            self.use(clip, plain: false)
+        }
+        controller.onOpenPanel = { [weak self] in self?.show() }
+        suggestionPopover = controller
+        controller.show(relativeTo: button,
+                        targetApp: store.suggestion?.targetApp ?? "",
+                        retry: { [weak self] in self?.store.requestSuggestion(trigger: .manual) })
+    }
+    @objc private func showSuggestionFromMenu() {
+        hide(animated: false)
+        showSuggestionPopover()
+    }
+    /// 有待处理推荐时，状态栏图标右上角叠一个珊瑚色圆点。
+    private func updateStatusIcon() {
+        guard let button = statusItem.button else { return }
+        let description = store.hasSuggestionSlot ? "Cliplet 剪切板，有 Jev 推荐" : "Cliplet 剪切板"
+        guard let base = NSImage(systemSymbolName: "square.on.square", accessibilityDescription: description) else { return }
+        guard store.hasSuggestionSlot else {
+            button.image = base
+            return
+        }
+        let isDark = button.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let tinted = base.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(paletteColors: [isDark ? .white : .black])) ?? base
+        let size = NSSize(width: base.size.width + 5, height: base.size.height + 5)
+        let image = NSImage(size: size)
+        image.lockFocus()
+        tinted.draw(in: NSRect(origin: .zero, size: base.size))
+        NSColor(srgbRed: 0.91, green: 0.47, blue: 0.47, alpha: 1).setFill()
+        NSBezierPath(ovalIn: NSRect(x: size.width - 6.5, y: size.height - 6.5, width: 5.5, height: 5.5)).fill()
+        image.unlockFocus()
+        image.isTemplate = false
+        button.image = image
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         pasteTask?.cancel()
         store.flush()
-        if let shortcut { UnregisterEventHotKey(shortcut) }
-        if let eventHandler { RemoveEventHandler(eventHandler) }
+        focusWatcher?.stop()
+        if let panelHotKey { HotKeyCenter.shared.unregister(panelHotKey) }
+        if let jevHotKey { HotKeyCenter.shared.unregister(jevHotKey) }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
     }
 }

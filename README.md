@@ -12,7 +12,7 @@ macOS 26+ 的导航和操作控件采用原生 Liquid Glass，macOS 14–15 回�
 
 ## 运行
 
-运行要求 macOS 14+；构建需要 Xcode 26+（包含 macOS 26 SDK），Package 使用 Swift tools 5.9。
+运行要求 macOS 14+；构建需要 Xcode 26+（包含 macOS 26 SDK），Package 使用 Swift tools 5.9。当前开发与验证环境为 Xcode 27.0 / Swift 6.4 / macOS 27 SDK，此时 Liquid Glass 分支为编译期生效状态。
 
 生成可分发的 DMG 安装镜像：
 

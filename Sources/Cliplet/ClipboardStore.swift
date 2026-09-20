@@ -456,5 +456,6 @@ final class ClipboardStore: ObservableObject {
         clips[2].boardID = boards[1].id
         for i in clips.indices { clips[i].createdAt = Date().addingTimeInterval(Double(-i * 180 - 20)) }
         selectedID = clips.first?.id
+        if CommandLine.arguments.contains("--demo-suggestion") { loadDemoSuggestion() }
     }
 }

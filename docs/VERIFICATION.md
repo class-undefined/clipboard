@@ -1,6 +1,6 @@
 # 验证记录
 
-验证环境：macOS 26.4 / Apple Silicon / Swift 6.3。应用最低支持 macOS 14，未在 macOS 14 或 Intel 硬件上实际运行验证。
+验证环境：Xcode 27.0 / Swift 6.4 / macOS 27 SDK / Apple Silicon。应用最低支持 macOS 14，未在 macOS 14 或 Intel 硬件上实际运行验证。
 
 ## 自动化
 
@@ -91,3 +91,42 @@ AccessibilityPermission 统一检查 AXIsProcessTrusted 与 CGPreflightPostEvent
 新增 setup-local-signing.sh：专用 RSA 3072 / SHA-256 代码签名证书，有效期 3650 天，digitalSignature + codeSigning，用于自用构建。钥匙串中原有同名证书为过期 TLS 证书，因此保留原证书并按新代码签名证书的指纹定位。私钥存入登录钥匙串，临时文件权限受 umask 077 保护并清理；用户级信任限定代码签名用途。build-app.sh 自动复用持久化指纹，不会每次生成新证书。首次签名身份迁移仍需辅助功能重新授权；后续权限持久性需要实际 TCC 验证。
 
 自签名校验通过：复制应用，将 CFBundleVersion 从 1 改为 2，用同一证书重新签名，两份 designated requirement 完全一致，均为 com.cliplet.mac + 固定证书指纹；更新副本通过旧版本要求验证。DMG 校验通过。该测试验证代码身份兼容性，未替代系统辅助功能授权的端到端验证。
+
+
+## Jev 智能推荐（2026-09-20）
+
+验证环境：Xcode 27.0 / Swift 6.4 / macOS 27 SDK / Apple Silicon。
+
+### 自动化
+
+`swift test`：94 项测试，0 失败。
+
+Jev 相关新增覆盖：
+
+- 候选集裁剪：条数上限收敛、排除应用永不入选、候选 ID 稳定且连续。
+- 出网前裁剪：超长文本截断、图像候选声明内容不可读、文件候选携带名称与扩展名。
+- 请求形状与 TypeSafe System One 契约一致；指纹忽略候选顺序但跟踪内容变化。
+- 解码：答案按 `type` 字段分派；未知答案类型直接解码失败，而不是静默取默认值。
+- 置信度门控：高置信 `pick` 生成推荐；`uncertain`、低于阈值、答案在候选集之外、缺少 `pick` 均不生成。
+- 掩码：短密钥整体掩码、文本保留首尾、凭据级先掩码密钥串再降级、财务级只掩码数字串、链接保留主机、凭据链接连主机一并掩码、文件名保留扩展名；图像掩码在不同级别产生不同像素；敏感度缺失或未知一律回退到掩码。
+- 凭据：加解密往返与文件权限、换机无法解密同一文件、篡改密文被拒绝、清除后文件消失、解密失败如实报告而非当作未配置。
+- 推荐槽位：无推荐时行为与接入前一致；有推荐时占据首槽并顺延快捷键编号；焦点跟随槽位；关闭推荐与禁用 Jev 均清空槽位；设置在重启后保持，全新安装保持默认值而非归零；无凭据时报告而不发请求；自动触发受限流而手动触发不受限；禁用或暂停状态永不请求。
+- `GlassCompatTests` 钉住编译期与运行期两条分支的一致性：`compiler(>=6.2)` 时 `hasLiquidGlass` 必须为真，macOS 26 以下 `usesLiquidGlass` 必须为假，避免换工具链后静默退回材质而无人察觉。
+
+### 工具链升级到 Xcode 27.0
+
+`swift build` 与 `swift build -c release` 均 0 警告 0 错误。Liquid Glass 分支（`#if compiler(>=6.2)`）现在是编译期生效的那条，不再是回退路径。
+
+`scripts/build-dmg.sh` 端到端执行通过：Release 构建、图标生成、ad-hoc 签名、`codesign --verify --deep --strict`、`hdiutil create` 与 `hdiutil verify` 全部成功，产物 `dist/Cliplet-1.0.0-arm64.dmg` 校验和 VALID。
+
+`hdiutil create -volname -format` 在 macOS 27 上会打印弃用警告，建议改用 `diskutil image create from/blank`。实测该替代命令：无 `zlib-level` 压缩级别参数（同一测试源 12800 字节 vs `hdiutil` 12583 字节），且没有对应的 `verify` 子命令，会让脚本失去「校验通过后才删除旧构建」这一步。因此本轮保留 `hdiutil`，仅记录弃用状态；待 Apple 移除或补全 `diskutil` 能力后再迁移。
+
+### 界面实际检查
+
+`swift run Cliplet --demo --demo-suggestion --snapshot /tmp/cliplet-suggestion.png` 渲染成功，面板包含标签页、搜索框、类型筛选、卡片条与底栏。放大左侧确认推荐卡占据首槽、被推荐的条目不再重复出现在卡片条中。
+
+### 尚未验证
+
+- 真实 Jev 请求：未使用有效凭据连通 TypeSafe 服务，端到端推断质量与线上限流表现未实测。
+- 焦点输入框文本采集：依赖辅助功能授权，未在本机完成授权后的实际取值验证。
+- 推荐浮窗在真实多显示器与全屏应用下的定位表现。

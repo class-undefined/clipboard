@@ -57,6 +57,30 @@ extension ClipboardStore {
         return filtered.indices.contains(index) ? filtered[index] : nil
     }
 
+    // MARK: - 演示
+
+    /// `--demo --demo-suggestion` 下塞一条假推荐。
+    /// 真实推荐要连服务、要凭据，设计评审时没法复现，所以留一个纯本地的入口。
+    /// 它不写 `lastJevFingerprint`，也不会被任何请求路径读到。
+    func loadDemoSuggestion() {
+        guard let target = clips.first(where: { $0.kind == .code }) ?? clips.first else { return }
+        let sample = JevSuggestion(
+            clipID: target.id,
+            title: target.title,
+            kind: target.kind,
+            source: target.source,
+            confidence: 0.87,
+            probabilities: ["clip_\(target.id.uuidString.prefix(4))": 0.87],
+            sensitivity: .personal,
+            sensitivityConfidence: 0.72,
+            targetApp: "Xcode",
+            createdAt: Date()
+        )
+        suggestion = sample
+        suggestionClip = target
+        suggestionFocused = true
+    }
+
     // MARK: - 凭据
 
     func loadJevCredential() {

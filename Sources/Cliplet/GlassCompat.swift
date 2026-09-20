@@ -5,7 +5,9 @@ import SwiftUI
 /// 所以这里用 `#if compiler(>=6.2)` 再做一层编译期分支：Xcode 26 走真实玻璃，
 /// 更早的工具链整体回退到 macOS 14 就有的 `.regularMaterial` 方案。
 ///
-/// 两条分支的视觉结果与本次改动前一致，构建脚本要求的仍是 Xcode 26。
+/// 两条分支的视觉结果与本次改动前一致。当前工具链是 Xcode 27.0 / Swift 6.4，
+/// `compiler(>=6.2)` 成立，所以真实玻璃分支现在是编译期生效的那条；
+/// 保留分支是为了旧工具链仍能构建，而不是还有谁在走回退。
 enum GlassCompat {
     /// 当前工具链是否带 macOS 26 SDK 的 Liquid Glass 符号。
     static let hasLiquidGlass: Bool = {

@@ -482,6 +482,24 @@ final class JevCredentialTests: XCTestCase {
     }
 }
 
+final class GlassCompatTests: XCTestCase {
+    /// 编译期支持和运行时可用是两件事：Xcode 16 的 SDK 里没有 Liquid Glass 符号，
+    /// 只能用 `#if compiler` 门控；而同一份二进制在旧系统上又要退回材质。
+    /// 这个用例把两者钉住，避免哪天换了工具链后静默退回材质却没人发现。
+    func testGlassAvailabilityMatchesToolchainAndOS() {
+        #if compiler(>=6.2)
+        XCTAssertTrue(GlassCompat.hasLiquidGlass, "Swift 6.2+ 的工具链应当带 Liquid Glass 符号")
+        #else
+        XCTAssertFalse(GlassCompat.hasLiquidGlass, "旧工具链的 SDK 里没有 Liquid Glass 符号")
+        #endif
+        if #available(macOS 26.0, *) {
+            XCTAssertEqual(GlassCompat.usesLiquidGlass, GlassCompat.hasLiquidGlass)
+        } else {
+            XCTAssertFalse(GlassCompat.usesLiquidGlass, "macOS 26 以下没有 Liquid Glass")
+        }
+    }
+}
+
 @MainActor
 final class JevSlotTests: XCTestCase {
     private func store() -> ClipboardStore {
